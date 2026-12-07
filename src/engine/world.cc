@@ -833,6 +833,7 @@ namespace dx {
                 }
             }
         }
+        std::unordered_set<UObject*> travellerSet(travellers.begin(), travellers.end());
         for (UObject* a : travellers) {
             TravelActor entry;
             entry.cls = a->cls;
@@ -853,6 +854,12 @@ namespace dx {
                     value.data.resize(property->elementSize() + 16);
                     property->construct(value.data.data());
                     property->copy(value.data.data(), a->data + offset);
+                    if (property->type == PropType::Object) {
+                        UObject* ref = *reinterpret_cast<UObject**>(value.data.data());
+                        if (ref && ref->isA(engineClasses().actor) && travellerSet.find(ref) == travellerSet.end()) {
+                            *reinterpret_cast<UObject**>(value.data.data()) = nullptr;
+                        }
+                    }
                     entry.values.push_back(std::move(value));
                 }
             }
@@ -869,6 +876,72 @@ namespace dx {
             }
         }
         travel.clear();
+    }
+
+    void World::preserveTravelObjects(const std::vector<TravelActor>& travel, Name oldLevelPkg)
+    {
+        if (travel.empty() || oldLevelPkg.none()) {
+            return;
+        }
+        Linker* oldLinker = objects::findLinker(oldLevelPkg);
+        UObject* oldPkgObj = oldLinker ? oldLinker->packageObject : nullptr;
+        if (!oldPkgObj) {
+            return;
+        }
+        UObject* transientPkg = objects::packageObject(Name("Transient"));
+        UClass* actorClass = engineClasses().actor;
+        std::deque<UObject*> queue;
+        std::unordered_set<UObject*> visited;
+        auto enqueue = [&](UObject* obj) {
+            if (!obj || obj->destroyed || obj->isA(actorClass)) {
+                return;
+            }
+            if (visited.insert(obj).second) {
+                queue.push_back(obj);
+            }
+        };
+        for (const TravelActor& entry : travel) {
+            for (const TravelValue& value : entry.values) {
+                if (value.property && value.property->type == PropType::Object) {
+                    enqueue(*reinterpret_cast<UObject* const*>(value.data.data()));
+                }
+            }
+        }
+        while (!queue.empty()) {
+            UObject* obj = queue.front();
+            queue.pop_front();
+            objects::ensureLoaded(obj);
+            bool fromOldPkg = (obj->linker == oldLinker) || (obj->outermost() == oldPkgObj);
+            if (fromOldPkg) {
+                obj->outer = transientPkg;
+                if (obj->linker == oldLinker) {
+                    obj->linker = nullptr;
+                    obj->exportRef = 0;
+                }
+            }
+            if (!obj->cls || !obj->data) {
+                continue;
+            }
+            for (UProperty* property : obj->cls->properties) {
+                if (property->type != PropType::Object) {
+                    continue;
+                }
+                for (int32_t i = 0; i < property->arrayDim; i++) {
+                    size_t offset = property->offset + static_cast<size_t>(i) * property->elementSize();
+                    UObject*& child = *reinterpret_cast<UObject**>(obj->data + offset);
+                    if (!child) {
+                        continue;
+                    }
+                    if (child->isA(actorClass)) {
+                        if (child->linker == oldLinker || child->outermost() == oldPkgObj) {
+                            child = nullptr;
+                        }
+                    } else if (child->linker == oldLinker || child->outermost() == oldPkgObj || child->outermost() == transientPkg) {
+                        enqueue(child);
+                    }
+                }
+            }
+        }
     }
 
     std::vector<UObject*> World::applyTravel(UObject* player)

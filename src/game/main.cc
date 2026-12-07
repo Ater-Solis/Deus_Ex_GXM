@@ -1279,6 +1279,9 @@ namespace {
             dx::audio::clearCaches();
 #endif
             if (!oldLevelPkg.none()) {
+#ifdef __vita__
+                dx::World::preserveTravelObjects(travel, oldLevelPkg);
+#endif
                 dx::objects::unloadPackage(oldLevelPkg);
             }
 #ifdef __vita__

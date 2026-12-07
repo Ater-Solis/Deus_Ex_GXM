@@ -71,6 +71,7 @@ namespace dx {
         std::vector<std::pair<std::string, std::string>> arrivalTravelInfo;
         bool replaceTravelInfo = false;
         static void releaseTravel(std::vector<TravelActor>& travel);
+        static void preserveTravelObjects(const std::vector<TravelActor>& travel, Name oldLevelPkg);
         std::vector<UObject*> applyTravel(UObject* player);
         void tick(float deltaSeconds);
         bool calcView(Vector& location, Rotator& rotation, float& fov);

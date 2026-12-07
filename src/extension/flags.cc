@@ -69,7 +69,18 @@ namespace dx::extension {
 
         UObject* findFlag(UObject* base, Name name, uint8_t type)
         {
+            if (!base) {
+                return nullptr;
+            }
+            objects::ensureLoaded(base);
+            if (!base->data) {
+                return nullptr;
+            }
             for (UObject* flag = flagbase::hashTable(base, bucketOf(name)); flag; flag = flag::nextFlag(flag)) {
+                objects::ensureLoaded(flag);
+                if (!flag->data) {
+                    break;
+                }
                 if (flag::FlagName(flag) == name && flag::flagType(flag) == type) {
                     return flag;
                 }
@@ -115,9 +126,20 @@ namespace dx::extension {
 
         bool deleteFlag(UObject* base, Name name, uint8_t type)
         {
+            if (!base) {
+                return false;
+            }
+            objects::ensureLoaded(base);
+            if (!base->data) {
+                return false;
+            }
             int32_t bucket = bucketOf(name);
             UObject* previous = nullptr;
             for (UObject* flag = flagbase::hashTable(base, bucket); flag; flag = flag::nextFlag(flag)) {
+                objects::ensureLoaded(flag);
+                if (!flag->data) {
+                    break;
+                }
                 if (flag::FlagName(flag) == name && flag::flagType(flag) == type) {
                     if (previous) {
                         flag::nextFlag(previous) = flag::nextFlag(flag);

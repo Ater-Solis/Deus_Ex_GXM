@@ -5184,8 +5184,8 @@ namespace dx {
             }
         }
         double elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        vitaRenderLog("[vita-prewarm] weapons=%zu meshes=%zu textures=%zu time=%.1fms\n",
-            warmedActors.size(), meshCount, texCount, elapsedMs);
+        vitaRenderLog("[vita-prewarm] weapons=%u meshes=%u textures=%u time=%.1fms\n",
+            static_cast<unsigned>(warmedActors.size()), static_cast<unsigned>(meshCount), static_cast<unsigned>(texCount), elapsedMs);
     }
 
     void SceneRenderer::preposeActorsVita(const std::vector<UObject*>& candidates, const View& view)
