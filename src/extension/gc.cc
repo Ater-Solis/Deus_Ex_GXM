@@ -36,9 +36,30 @@ namespace dx::extension {
 
         UFont* fontOf(UObject* font)
         {
+            if (!font) {
+                return nullptr;
+            }
+            static UObject* lastKey0 = nullptr;
+            static UFont* lastVal0 = nullptr;
+            static UObject* lastKey1 = nullptr;
+            static UFont* lastVal1 = nullptr;
+            if (font == lastKey0) {
+                return lastVal0;
+            }
+            if (font == lastKey1) {
+                std::swap(lastKey0, lastKey1);
+                std::swap(lastVal0, lastVal1);
+                return lastVal0;
+            }
             UFont* value = cast<UFont>(font);
             if (value) {
-                objects::ensureLoaded(value);
+                if (!value->loaded) {
+                    objects::ensureLoaded(value);
+                }
+                lastKey1 = lastKey0;
+                lastVal1 = lastVal0;
+                lastKey0 = font;
+                lastVal0 = value;
             }
             return value;
         }
@@ -495,11 +516,16 @@ namespace dx::extension {
     void UGC::drawTile(UObject* texture, float destX, float destY, float destWidth, float destHeight, float srcX, float srcY, float srcWidth, float srcHeight, const Color& color, BlendStyle style, bool smooth)
     {
         Canvas2D* canvas = state().canvas;
-        UTexture* tex = cast<UTexture>(texture);
-        if (!canvas || !tex || destWidth <= 0 || destHeight <= 0 || !gc::bDrawEnabled(this)) {
+        if (!canvas || !texture || destWidth <= 0 || destHeight <= 0 || !gc::bDrawEnabled(this)) {
             return;
         }
-        objects::ensureLoaded(tex);
+        UTexture* tex = cast<UTexture>(texture);
+        if (!tex) {
+            return;
+        }
+        if (!tex->loaded) {
+            objects::ensureLoaded(tex);
+        }
         if (drawScale != 1.0f) {
             float scaledLeft = std::round(offsetX + (destX - offsetX) * drawScale);
             float scaledTop = std::round(offsetY + (destY - offsetY) * drawScale);
@@ -632,8 +658,26 @@ namespace dx::extension {
                 if (c == '\n' || !font) {
                     continue;
                 }
-                lineHeight = std::max(lineHeight, drawChar(font, c, state.useColor ? state.color : context.textColor, state.underline, x, y));
-                x += glyphOf(font, c).width;
+                Glyph g = glyphOf(font, c);
+                if (g.texture && g.width > 0 && g.height > 0) {
+                    const Color& col = state.useColor ? state.color : context.textColor;
+                    BlendStyle style = textStyle();
+                    drawTile(g.texture, std::trunc(x + 0.1f), std::trunc(y + 0.1f), g.width, g.height, g.u, g.v, g.width, g.height, col, style, false);
+                    if (state.underline && gc::underlineHeight(this) > 0) {
+                        static UObject* solid = nullptr;
+                        if (!solid) {
+                            solid = objects::loadObject("Extension.Solid", nullptr);
+                            objects::ensureLoaded(solid);
+                        }
+                        float width = g.width - 1.0f;
+                        float height = gc::underlineHeight(this);
+                        if (solid && width > 0) {
+                            drawTile(solid, std::trunc(x + 0.1f), std::trunc(y + g.height - gc::baselineOffset(this) + 0.1f), width, height, 0, 0, width, height, col, style, false);
+                        }
+                    }
+                }
+                lineHeight = std::max(lineHeight, g.height);
+                x += g.width;
             }
             if (lineHeight < 1.0f && font) {
                 lineHeight = glyphOf(font, ' ').height;
@@ -661,8 +705,25 @@ namespace dx::extension {
             if (c == '\n' || !font) {
                 continue;
             }
-            drawChar(font, c, state.useColor ? state.color : context.textColor, state.underline, x, y);
-            x += glyphOf(font, c).width;
+            Glyph g = glyphOf(font, c);
+            if (g.texture && g.width > 0 && g.height > 0) {
+                const Color& col = state.useColor ? state.color : context.textColor;
+                BlendStyle style = textStyle();
+                drawTile(g.texture, std::trunc(x + 0.1f), std::trunc(y + 0.1f), g.width, g.height, g.u, g.v, g.width, g.height, col, style, false);
+                if (state.underline && gc::underlineHeight(this) > 0) {
+                    static UObject* solid = nullptr;
+                    if (!solid) {
+                        solid = objects::loadObject("Extension.Solid", nullptr);
+                        objects::ensureLoaded(solid);
+                    }
+                    float width = g.width - 1.0f;
+                    float height = gc::underlineHeight(this);
+                    if (solid && width > 0) {
+                        drawTile(solid, std::trunc(x + 0.1f), std::trunc(y + g.height - gc::baselineOffset(this) + 0.1f), width, height, 0, 0, width, height, col, style, false);
+                    }
+                }
+            }
+            x += g.width;
         }
     }
 

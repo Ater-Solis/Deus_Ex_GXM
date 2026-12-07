@@ -19,6 +19,7 @@ namespace dx {
 
         void begin(int width, int height);
         void flush();
+        void resetTextureCache() { lastTex = nullptr; }
 
         float width() const override;
         float height() const override;
