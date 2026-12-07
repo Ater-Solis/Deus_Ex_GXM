@@ -22,10 +22,10 @@ A native PlayStation Vita port of **Deus Ex (2000)** powered by a custom `sceGxm
 ### Requirements
 - A PlayStation Vita / PS TV running HENkaku / Ensō (3.60 or 3.65+).
 - A legal copy of **Deus Ex: Game of the Year Edition (1112fm)** (Steam, GOG, or retail) or the **Deus Ex Demo (1002f)**.
-- The `opende.vpk` release (Title ID: `ODEVITA01`, LiveArea title: **Deus Ex**).
+- The `DXV.vpk` release (Title ID: `DXGXM2000`, LiveArea title: **Deus Ex**).
 
 ### Installation
-1. Install `opende.vpk` on your PS Vita using **VitaShell**.
+1. Install `DXV.vpk` on your PS Vita using **VitaShell**.
 2. Create the folder `ux0:data/DXV/` on your Vita's memory card / SD2Vita.
 3. Copy your installed PC Deus Ex data folders (`System`, `Maps`, `Textures`, `Sounds`, `Music`) into either:
    - `ux0:data/DXV/game-data/` *(recommended)*, or
@@ -140,7 +140,7 @@ cmake --build build-vita -j 8
 When the build finishes, the packaged VPK is written to:
 
 ```text
-build-vita/src/opende.vpk
+build-vita/src/DXV.vpk
 ```
 
 ### Build Options
