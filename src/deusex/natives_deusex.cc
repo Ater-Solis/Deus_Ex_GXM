@@ -25,6 +25,10 @@
 #include <psp2/io/devctl.h>
 #endif
 
+#ifdef __vita__
+extern "C" void dxVitaLogAppend(const char* text, size_t len);
+#endif
+
 namespace dx {
     namespace {
         struct DeusExState {
@@ -1021,8 +1025,10 @@ namespace dx {
             if (iterator && iterator->destroyed) {
                 iterator = nullptr;
             }
+            bool createdIterator = false;
             if (cls && !iterator) {
                 iterator = objects::newObject(cast<UClass>(cls), owner, Name(), RF_Transient);
+                createdIterator = iterator != nullptr;
             } else if (!cls && iterator) {
                 objects::destroyObject(iterator);
                 iterator = nullptr;
@@ -1030,6 +1036,8 @@ namespace dx {
             if (!iterator) {
                 return false;
             }
+            static const Name nameParticleIterator("ParticleIterator");
+            static const Name nameLaserIterator("LaserIterator");
             UObject* player = world.player();
             static const Name nameInit("Init");
             vm::Call init(iterator, nameInit);
@@ -1037,8 +1045,18 @@ namespace dx {
                 init.obj(player).run();
             }
             *reinterpret_cast<UObject**>(field(iterator, "Observer")) = player;
-            static const Name nameParticleIterator("ParticleIterator");
-            static const Name nameLaserIterator("LaserIterator");
+            if (createdIterator && iterator->isA(nameLaserIterator)) {
+                static const Name nameCalcTrace("CalcTrace");
+                if (UFunction* fn = owner->cls ? owner->cls->findFunction(nameCalcTrace) : nullptr) {
+                    vm::Call calc(owner, nameCalcTrace);
+                    if (calc.valid()) {
+                        if (!fn->params.empty()) {
+                            calc.f(0.05f);
+                        }
+                        calc.run();
+                    }
+                }
+            }
             int32_t& index = *reinterpret_cast<int32_t*>(field(iterator, "Index"));
             int32_t& maxItems = *reinterpret_cast<int32_t*>(field(iterator, "MaxItems"));
             for (index = 0; index < maxItems; index++) {

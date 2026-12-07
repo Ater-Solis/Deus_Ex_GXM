@@ -155,6 +155,7 @@ namespace dx {
             if (hasComp && *reinterpret_cast<uint32_t*>(hasComp)) {
                 readMipsLazy(source.file(), pos, compressedMips, version);
             }
+            reader.seek(pos);
             return;
         }
 #endif
