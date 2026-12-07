@@ -73,8 +73,14 @@ namespace dx {
     }
 
     void GxmRenderDevice::bindGammaTarget(int, int) {}
-    void GxmRenderDevice::resolveGamma(int, int, float) {}
-    void GxmRenderDevice::applyGamma(int, int, float) {}
+    void GxmRenderDevice::resolveGamma(int, int, float exponent)
+    {
+        gxm::setGammaExponent(exponent);
+    }
+    void GxmRenderDevice::applyGamma(int, int, float exponent)
+    {
+        gxm::setGammaExponent(exponent);
+    }
 
     void GxmRenderDevice::beginScene(int, int, int, OcclusionQuality)
     {
@@ -428,7 +434,7 @@ namespace dx {
 
         if (vertUniformsDirty) {
             void* vbuf = nullptr;
-            sceGxmReserveVertexDefaultUniformBuffer(ctx, &vbuf);
+            if (sceGxmReserveVertexDefaultUniformBuffer(ctx, &vbuf) == SCE_OK && vbuf) {
             const auto& p = gxm::getVertexParams(currentVariant);
             if (p.uViewProj) {
                 sceGxmSetUniformDataF(vbuf, p.uViewProj, 0, 16, gxmViewProj.data());
@@ -476,6 +482,7 @@ namespace dx {
                     }
                 }
             }
+            }
             vertUniformsDirty = false;
         }
 
@@ -483,7 +490,7 @@ namespace dx {
             const auto& fpParams = gxm::getFragmentParams(currentVariant);
             if (fpParams.uTextured || fpParams.uHasLightmap || fpParams.uIsFog || fpParams.uTint || fpParams.uLightCount) {
                 void* fbuf = nullptr;
-                sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fbuf);
+                if (sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fbuf) == SCE_OK && fbuf) {
                 if (fpParams.uTextured) {
                     float t = (currentFlags & SHADER_Textured) != 0 ? 1.0f : 0.0f;
                     sceGxmSetUniformDataF(fbuf, fpParams.uTextured, 0, 1, &t);
@@ -510,6 +517,7 @@ namespace dx {
                 }
                 if (fpParams.uLightDirection && dynLightCount > 0) {
                     sceGxmSetUniformDataF(fbuf, fpParams.uLightDirection, 0, static_cast<unsigned int>(dynLightCount * 4), dynLightDir);
+                }
                 }
             }
             fragUniformsDirty = false;
@@ -741,6 +749,7 @@ namespace dx {
 
     void GxmRenderDevice::clearTextures()
     {
+        canvas2d.resetTextureCache();
         textures.clear();
     }
 

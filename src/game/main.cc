@@ -1990,7 +1990,7 @@ namespace {
                         if (held && !held->destroyed && held->isA(nameBino)) {
                             dx::vm::Call(held, dx::Name("Activate")).run();
                         } else {
-                            dx::console::execute(player, "Scope");
+                            dx::console::execute(player, "ToggleScope");
                         }
                     }
 
@@ -2567,9 +2567,9 @@ namespace {
                     vitaFrameCount = 0;
                 }
             }
-            // Precise 25 FPS cap (40 ms target): only sleep for remaining budget, never penalize slow frames
-            if (workMs < 40.0) {
-                sceKernelDelayThread(static_cast<SceUInt>((40.0 - workMs) * 1000.0));
+            // Precise 30 FPS cap (33.333 ms target): only sleep for remaining budget, never penalize slow frames
+            if (workMs < 33.333) {
+                sceKernelDelayThread(static_cast<SceUInt>((33.333 - workMs) * 1000.0));
             }
 #else
             SDL_GL_SwapWindow(window);
@@ -2752,7 +2752,7 @@ int main(int argc, char** argv)
 #ifdef __vita__
     scePowerSetGpuClockFrequency(166);
     vitaLogReset();
-    vitaLog("OpenDE PS Vita Prototype starting (333MHz CPU / 166MHz GPU, 640x368 3D, 25fps cap)...\n");
+    vitaLog("OpenDE PS Vita Prototype starting (333MHz CPU / 166MHz GPU, 640x368 3D, 30fps cap)...\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);

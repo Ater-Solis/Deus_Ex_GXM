@@ -82,6 +82,7 @@ namespace dx::gxm {
 
     // Hardware clear via fullscreen triangle (restores active viewport/depth/cull state).
     void clear(bool color, bool depth, float depthValue);
+    void setGammaExponent(float exponent);
     void blitOffscreenToDisplay();
     void readDisplayPixels(int width, int height, uint8_t* rgba);
 

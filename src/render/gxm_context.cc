@@ -343,6 +343,8 @@ namespace dx::gxm {
         SceGxmShaderPatcherId blitFragId = nullptr;
         SceGxmVertexProgram* blitVertProg = nullptr;
         SceGxmFragmentProgram* blitFragProg = nullptr;
+        const SceGxmProgramParameter* blitGammaParam = nullptr;
+        float blitGammaExponent = 0.8f;
 
         int vertIndexForVariant(int32_t variant)
         {
@@ -563,6 +565,7 @@ namespace dx::gxm {
             if (sceGxmShaderPatcherRegisterProgram(gxmPatcher, bf, &blitFragId) < 0) {
                 return false;
             }
+            blitGammaParam = sceGxmProgramFindParameterByName(bf, "uGamma");
             const SceGxmProgramParameter* bPos = sceGxmProgramFindParameterByName(bv, "aPos");
             const SceGxmProgramParameter* bUv = sceGxmProgramFindParameterByName(bv, "aUV");
             SceGxmVertexAttribute bAttrs[2] {};
@@ -1176,6 +1179,11 @@ namespace dx::gxm {
         applyDepthAndCull();
     }
 
+    void setGammaExponent(float exponent)
+    {
+        blitGammaExponent = std::clamp(exponent, 0.2f, 2.5f);
+    }
+
     void blitOffscreenToDisplay()
     {
         beginDisplayScene();
@@ -1191,6 +1199,12 @@ namespace dx::gxm {
 
         sceGxmSetVertexProgram(gxmCtx, blitVertProg);
         sceGxmSetFragmentProgram(gxmCtx, blitFragProg);
+        if (blitGammaParam) {
+            void* fbuf = nullptr;
+            if (sceGxmReserveFragmentDefaultUniformBuffer(gxmCtx, &fbuf) == SCE_OK && fbuf) {
+                sceGxmSetUniformDataF(fbuf, blitGammaParam, 0, 1, &blitGammaExponent);
+            }
+        }
         sceGxmSetFragmentTexture(gxmCtx, 0, &offscreenColorTex[backBufferIndex]);
         sceGxmSetVertexStream(gxmCtx, 0, blitQuadVerts);
         sceGxmDraw(gxmCtx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, identityIndexBuffer(), 6);
