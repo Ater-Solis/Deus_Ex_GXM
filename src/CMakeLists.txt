@@ -149,7 +149,7 @@ foreach(tgt ${DX_TARGETS})
   target_compile_options(${tgt} PRIVATE ${DEUSEX_WARNINGS})
 
   if(VITA)
-    target_compile_options(${tgt} PRIVATE -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffunction-sections -fdata-sections)
+    target_compile_options(${tgt} PRIVATE -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffunction-sections -fdata-sections -flto=auto)
   endif()
 
   if(SANITIZER_FLAGS)
@@ -163,11 +163,11 @@ foreach(tgt ${DX_TARGETS})
 endforeach()
 
 if(VITA)
-  target_link_options(deusex PRIVATE -Wl,--gc-sections)
+  target_link_options(deusex PRIVATE -Wl,--gc-sections -flto=auto)
   set_target_properties(deusex PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
   vita_create_self(deusex.self deusex)
-  vita_create_vpk(opende.vpk "ODEVITA01" deusex.self
+  vita_create_vpk(DXV.vpk "DXGXM2000" deusex.self
     VERSION "01.00"
     NAME "Deus Ex"
     FILE "${CMAKE_SOURCE_DIR}/sce_sys/icon0.png" sce_sys/icon0.png
