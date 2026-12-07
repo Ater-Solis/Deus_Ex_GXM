@@ -162,4 +162,3 @@ build-vita/src/opende.vpk
   - AnthraX
   - Marco888
 - The **VitaSDK** team and the PlayStation Vita homebrew community.
-
