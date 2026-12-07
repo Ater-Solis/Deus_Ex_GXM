@@ -600,6 +600,10 @@ namespace dx {
         vitaRenderablesLevel = nullptr;
         vitaScannedActors = 0;
         vitaLastActor = nullptr;
+        cachedSkyLevel = nullptr;
+        cachedSkyZone = 0;
+        cachedSkyFrame = 0;
+        cachedSkyActors.clear();
         cachedGatherVis = nullptr;
         cachedGatherGen = 0;
         cachedGatherZoneMask = 0;
@@ -2305,10 +2309,6 @@ namespace dx {
         drawLevelGeometry(sky, false);
 #ifdef __vita__
         if (skyIndex != 0) {
-            static ULevel* cachedSkyLevel = nullptr;
-            static uint8_t cachedSkyZone = 0;
-            static uint64_t cachedSkyFrame = 0;
-            static std::vector<UObject*> cachedSkyActors;
             if (cachedSkyLevel != levelData.level || cachedSkyZone != skyIndex || (sceneFrame - cachedSkyFrame >= 30)) {
                 cachedSkyLevel = levelData.level;
                 cachedSkyZone = skyIndex;
@@ -3369,6 +3369,7 @@ namespace dx {
         }
 #endif
         applyView(view);
+        device->setDepthWrite(false);
         static std::vector<size_t> order;
         order.resize(translucentCount);
         for (size_t i = 0; i < translucentCount; i++) {
@@ -3668,6 +3669,12 @@ namespace dx {
             || (renderMode != RenderMode::Textured && renderMode != RenderMode::Unlit && renderMode != RenderMode::LightingOnly)) {
             return false;
         }
+#ifdef DX_VITA_GXM
+        // Use the standard vertex-lit CPU path for translucent mesh actors (e.g. LaserProxy / ElectricityEmitter arcs).
+        if (isTranslucentFlags(styleFlags(actor))) {
+            return false;
+        }
+#endif
         bool hasBlend = false;
         for (int slot = 0; slot < 4; slot++) {
             if (!animState.blendSequences[slot].none() && animState.blendFrames[slot] != 0.0f) {
@@ -3784,30 +3791,6 @@ namespace dx {
             return false;
         }
 
-        // Resolve cached actor lights (bypass cache when any dynamic light like the flashlight is active, or for player weapon)
-        MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, lightActor }];
-        Vector lightPos = actor::Location(lightActor);
-        UObject* playerActor = World::current ? World::current->player() : nullptr;
-        bool lightCacheOk = !nearDynamicLight(lightPos) && (lightActor != playerActor) && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < 10) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
-        if (lightCacheOk) {
-            for (UObject* l : cache.lights.actors) {
-                if (!l || l->destroyed || !actor::bStatic(l)) {
-                    lightCacheOk = false;
-                    break;
-                }
-            }
-        }
-        if (lightCacheOk) {
-            actorLights = cache.lights.actors;
-            actorLightPrepared = cache.lights.prepared;
-            actorLightColors = cache.lights.colors;
-        } else {
-            selectActorLights(lightActor);
-            storeLights(cache.lights);
-            cache.lightFrame = sceneFrame;
-            cache.lightLoc = lightPos;
-        }
-
         UObject* zone = zoneForActor(lightActor);
         Vector ambient = zoneAmbient(zone);
         uint8_t glow = actor::AmbientGlow(actor);
@@ -3817,6 +3800,15 @@ namespace dx {
         uint32_t actorFlags = styleFlags(actor);
         bool unlitActor = actor::bUnlit(actor) != 0;
         float clampedGlow = std::clamp(0.5f * scaleGlow + static_cast<float>(glow) / 256.0f, 0.0f, 1.0f);
+#ifdef DX_VITA_GXM
+        // First-person overlays render directly onto the display RT after blitOffscreenToDisplay() already applied gamma,
+        // so lift overlay lighting by the same gamma curve so weapons match environmental brightness.
+        if (!dx::gxm::inOffscreenScene() && gammaExponent > 0.01f && gammaExponent < 0.999f) {
+            float gammaBoost = std::pow(0.35f, gammaExponent) / 0.35f;
+            scaleGlow *= gammaBoost;
+            clampedGlow = std::clamp(std::pow(std::max(clampedGlow, 0.0001f), gammaExponent), 0.0f, 1.0f);
+        }
+#endif
 
         GpuMeshUniforms u {};
         u.origin[0] = transform.origin.x; u.origin[1] = transform.origin.y; u.origin[2] = transform.origin.z;
@@ -3829,6 +3821,29 @@ namespace dx {
         u.params[1] = clampedGlow;
         int32_t lc = 0;
         if (!unlitActor && renderMode != RenderMode::Unlit) {
+            // Resolve cached actor lights (bypass cache when any dynamic light like the flashlight is active, or for player weapon)
+            MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, lightActor }];
+            Vector lightPos = actor::Location(lightActor);
+            UObject* playerActor = World::current ? World::current->player() : nullptr;
+            bool lightCacheOk = !nearDynamicLight(lightPos) && (lightActor != playerActor) && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < 10) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
+            if (lightCacheOk) {
+                for (UObject* l : cache.lights.actors) {
+                    if (!l || l->destroyed || !actor::bStatic(l)) {
+                        lightCacheOk = false;
+                        break;
+                    }
+                }
+            }
+            if (lightCacheOk) {
+                actorLights = cache.lights.actors;
+                actorLightPrepared = cache.lights.prepared;
+                actorLightColors = cache.lights.colors;
+            } else {
+                selectActorLights(lightActor);
+                storeLights(cache.lights);
+                cache.lightFrame = sceneFrame;
+                cache.lightLoc = lightPos;
+            }
             for (size_t i = 0; i < actorLights.size() && lc < 4; i++) {
                 if (actorLights[i] == lightActor) {
                     continue;
@@ -3854,33 +3869,55 @@ namespace dx {
         }
         u.lightCount = lc;
 
+        size_t skinCount = std::max<size_t>(mesh->textures.size(), 8);
+        size_t environmentSlot = skinCount;
         std::vector<UTexture*>& skins = scratchSkins;
-        skins.assign(std::max<size_t>(mesh->textures.size(), 8), nullptr);
-        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
-        for (size_t i = 0; i < skins.size(); i++) {
-            skins[i] = matrix && i < mesh->textures.size() ? matrix : meshSkin(actor, mesh, i);
-        }
-        size_t environmentSlot = skins.size();
-        skins.push_back(meshEnvironmentMap(actor, mesh, zoneForActor(actor), levelData.levelInfo, matrix));
-
         std::vector<const GLTextureInfo*>& slotInfo = scratchSlotInfo;
         std::vector<uint32_t>& slotFlags = scratchSlotFlags;
-        slotInfo.assign(skins.size(), nullptr);
-        slotFlags.assign(skins.size(), 0);
-        for (size_t i = 0; i < skins.size(); i++) {
-            UTexture* texture = device->animated(skins[i]);
-            if (texture) {
-                slotInfo[i] = device->texture(texture);
-                slotFlags[i] = textureFlags(texture) & (PF_Masked | PF_Unlit);
+        skins.assign(skinCount + 1, nullptr);
+        slotInfo.assign(skinCount + 1, nullptr);
+        slotFlags.assign(skinCount + 1, 0);
+        uint32_t resolvedMask = 0;
+        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
+        auto resolveSlot = [&](size_t s) {
+            if (s < 32 && (resolvedMask & (1u << s))) {
+                return;
             }
-        }
+            if (s < 32) {
+                resolvedMask |= (1u << s);
+            }
+            UTexture* raw = nullptr;
+            if (s == environmentSlot) {
+                raw = meshEnvironmentMap(actor, mesh, (actor == lightActor) ? zone : zoneForActor(actor), levelData.levelInfo, matrix);
+            } else {
+                raw = (matrix && s < mesh->textures.size()) ? matrix : meshSkin(actor, mesh, s);
+            }
+            skins[s] = raw;
+            if (raw) {
+                UTexture* texture = device->animated(raw);
+                if (texture) {
+                    slotInfo[s] = device->texture(texture);
+                    slotFlags[s] = textureFlags(texture) & (PF_Masked | PF_Unlit);
+                }
+            }
+        };
 
         for (const LocalGroupRef& g : localGroups) {
             if (g.texSlot >= environmentSlot) {
                 continue;
             }
             uint32_t flags = g.baseFlags | actorFlags;
-            size_t slot = ((flags & PF_Environment) || !skins[g.texSlot]) ? environmentSlot : g.texSlot;
+            size_t slot = g.texSlot;
+            if (flags & PF_Environment) {
+                slot = environmentSlot;
+                resolveSlot(slot);
+            } else {
+                resolveSlot(slot);
+                if (!skins[slot]) {
+                    slot = environmentSlot;
+                    resolveSlot(slot);
+                }
+            }
             const GLTextureInfo* info = slotInfo[slot];
             if (!info) {
                 continue;
@@ -4429,6 +4466,13 @@ namespace dx {
                 if (flags & PF_Modulated) {
                     color = { 1, 1, 1 };
                 }
+#ifdef DX_VITA_GXM
+                if (!dx::gxm::inOffscreenScene() && gammaExponent > 0.01f && gammaExponent < 0.999f && !(flags & PF_Modulated)) {
+                    color.x = color.x > 0.0f ? std::pow(std::min(color.x, 1.0f), gammaExponent) : 0.0f;
+                    color.y = color.y > 0.0f ? std::pow(std::min(color.y, 1.0f), gammaExponent) : 0.0f;
+                    color.z = color.z > 0.0f ? std::pow(std::min(color.z, 1.0f), gammaExponent) : 0.0f;
+                }
+#endif
                 vertex.r = std::min(color.x, 1.0f);
                 vertex.g = std::min(color.y, 1.0f);
                 vertex.b = std::min(color.z, 1.0f);
@@ -5834,19 +5878,20 @@ namespace dx {
             if (actor::bStatic(a) && actor::bHidden(a)) {
                 return;
             }
-            // Skip invisible gameplay-logic actor hierarchies (PathNode, Trigger, InterpolationPoint, Skill, Augmentation, ZoneInfo, etc.)
-            static const Name nameNavPoint("NavigationPoint");
-            static const Name nameTriggers("Triggers");
-            static const Name nameKeypoint("Keypoint");
-            static const Name nameInfo("Info");
-            if (a->isA(nameNavPoint) || a->isA(nameTriggers) || a->isA(nameKeypoint) || a->isA(nameInfo)) {
-                return;
-            }
             uint8_t dt = actor::DrawType(a);
             bool hasIter = actor::RenderIteratorClass(a) != nullptr;
             static const Name nameLaserEmitter("LaserEmitter");
             static const Name nameParticleGen("ParticleGenerator");
             bool isIterActor = hasIter || a->isA(nameLaserEmitter) || a->isA(nameParticleGen);
+            // Skip invisible gameplay-logic actor hierarchies (PathNode, Trigger, InterpolationPoint, Skill, Augmentation, ZoneInfo, etc.),
+            // but NEVER skip RenderIteratorClass / LaserEmitter / ElectricityEmitter / ParticleGenerator (which extend Keypoint/Triggers!).
+            static const Name nameNavPoint("NavigationPoint");
+            static const Name nameTriggers("Triggers");
+            static const Name nameKeypoint("Keypoint");
+            static const Name nameInfo("Info");
+            if (!isIterActor && (a->isA(nameNavPoint) || a->isA(nameTriggers) || a->isA(nameKeypoint) || a->isA(nameInfo))) {
+                return;
+            }
             if (dt != 0 || isIterActor) {
                 if (!vitaRenderableSet.insert(a).second) {
                     return;
@@ -6005,13 +6050,15 @@ namespace dx {
                 if (isPortal) {
                     continue;
                 }
+                static const Name nameLaserEmitter("LaserEmitter");
+                bool isLaser = actor->isA(nameLaserEmitter);
                 Vector ownerLoc = actor::Location(actor);
                 float ownerDistSq = (ownerLoc - view.location).sizeSquared();
                 if (ownerDistSq > 1400.0f * 1400.0f) {
                     continue;
                 }
                 bool closeFx = ownerDistSq < 400.0f * 400.0f;
-                if (!closeFx && !inFrustum(view, ownerLoc, 256.0f)) {
+                if (!closeFx && !inFrustum(view, ownerLoc, isLaser ? 640.0f : 256.0f)) {
                     continue;
                 }
                 uint8_t ownerZone = actorZone(actor);
@@ -6019,12 +6066,12 @@ namespace dx {
                     continue;
                 }
                 int emittedParticles = 0;
-                const int maxParticles = closeFx ? 24 : 14;
+                const int maxParticles = isLaser ? 64 : (closeFx ? 24 : 14);
                 bool iterated = iteratorHook(actor, [&](UObject* item) {
                     if (emittedParticles >= maxParticles) {
                         return;
                     }
-                    if (!closeFx) {
+                    if (!closeFx && !isLaser) {
                         uint8_t itemZone = actorZone(item);
                         if (itemZone != 0 && !(view.zoneMask & (1ull << (itemZone & 63)))) {
                             return;

@@ -559,6 +559,10 @@ namespace dx {
         uint64_t cachedGatherZoneMask = 0;
         std::vector<std::vector<int32_t>> cachedBatchFirsts;
         std::vector<std::vector<int32_t>> cachedBatchCounts;
+        ULevel* cachedSkyLevel = nullptr;
+        uint8_t cachedSkyZone = 0;
+        uint64_t cachedSkyFrame = 0;
+        std::vector<UObject*> cachedSkyActors;
         void queueTranslucentGpuMesh(uint32_t flags, uint32_t texture, uint32_t vao, int32_t count, const GpuMeshUniforms& uniforms, const GLVertex* dynVerts = nullptr);
         bool drawMeshGpuStatic(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, const MeshAnimState& animState, bool doLod, int32_t vertexSubset, int32_t modelVerts);
 #endif
