@@ -1,157 +1,165 @@
-# OpenDE
+# Deus Ex for PlayStation Vita (OpenDE Vita Port)
 
-An open-source reimplementation of the Deus Ex engine and UnrealEd. It runs
-the original game's UnrealScript bytecode from the shipped `.u` packages on a
-new C++ engine built on SDL2 and OpenGL 3.3.
+A native PlayStation Vita port of **Deus Ex (2000)** powered by a custom `sceGxm` backend for [OpenDE](https://github.com/jarmitage99/OpenDE) — an open-source C++23 reimplementation of the original Unreal Engine 1 / Deus Ex engine that runs the game's original UnrealScript bytecode directly from the shipped `.u` packages.
 
-The original game data is required and is not included.
+> **Note:** Original **Deus Ex** game data is required and is **not** included.
 
 ## Features
 
-- Runs natively on Linux, Windows, macOS and in the browser
-- Widescreen support with Hor+ field of view
-- imgui-based editor
-- Anisotropic filtering, trilinear filtering
-- MSAA and FXAA
-- Smooth lighting: bicubic filtering of lightmaps
-- Detail textures visible at longer distances
+- **Native `sceGxm` Renderer**: Built directly on PlayStation Vita's `sceGxm` graphics API with precompiled `.gxp` shaders — **no `vitaGL`, `kubridge`, or `libshacccg.suprx` plugins required**.
+- **Stock-Clock Performance**: Multi-core visibility/BSP batching, 4-core lightmap baking, NEON-accelerated math, and dynamic LOD/actor scheduling tuned for stock Vita clocks (333 MHz CPU / 166 MHz GPU).
+- **Console-First Controls**:
+  - Dual-analog movement and aiming.
+  - Radial **Tool Belt Wheel** and **Augmentation Wheel** controlled with the Right Stick.
+  - Full D-Pad / button navigation across the Main Menu, Pause Menu, Dialogue, Inventory/Persona, Computers/Hacking, ATMs, and Keypads — alongside optional analog cursor and front touchscreen support.
+  - Native PS Vita on-screen keyboard (IME) for text fields (save names, computer logins, character naming).
+- **Widescreen 960×544 Presentation**: Native Vita display output with Hor+ widescreen FOV and full audio/music playback.
 
-## Requirements
+---
 
-Debian/Ubuntu with:
+## Setup Guide
 
-    $ sudo apt install build-essential cmake pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev libgl-dev libegl-dev libasound2-dev libpulse-dev libwayland-dev wayland-protocols libdecor-0-dev libssl-dev
+### Requirements
+- A PlayStation Vita / PS TV running HENkaku / Ensō (3.60 or 3.65+).
+- A legal copy of **Deus Ex: Game of the Year Edition (1112fm)** (Steam, GOG, or retail) or the **Deus Ex Demo (1002f)**.
+- The `opende.vpk` release (Title ID: `ODEVITA01`, LiveArea title: **Deus Ex**).
 
-Every other library dependency is vendored in `vendor/` and built with the project.
+### Installation
+1. Install `opende.vpk` on your PS Vita using **VitaShell**.
+2. Create the folder `ux0:data/DXV/` on your Vita's memory card / SD2Vita.
+3. Copy your installed PC Deus Ex data folders (`System`, `Maps`, `Textures`, `Sounds`, `Music`) into either:
+   - `ux0:data/DXV/game-data/` *(recommended)*, or
+   - `ux0:data/DXV/` directly.
 
-## Game data
+Your directory layout should look like this:
 
-Copy the contents of an installed Deus Ex (GOTY 1112fm) into `game-data/`, so
-that `game-data/System`, `game-data/Maps`, `game-data/Textures`,
-`game-data/Sounds` and `game-data/Music` exist. Another location can be given
-at configure time with `-DDEUSEX_GAME_DATA=/path/to/deusex`.
+```text
+ux0:data/DXV/
+├── game-data/
+│   ├── Maps/
+│   ├── Music/
+│   ├── Sounds/
+│   ├── System/
+│   │   └── DeusEx.u
+│   └── Textures/
+├── save/          # Created automatically (DeusEx.ini, User.ini, Save/)
+└── log.txt        # Created automatically (runtime diagnostic log)
+```
 
-The Deus Ex demo (version 1002f) works too, for example
-`DEUSEX_GAME_DATA=demo-data build/bin/deusex`.
+4. Launch **Deus Ex** from the LiveArea.
 
-At runtime the game and the editor look for the data in this order: the
-`DEUSEX_GAME_DATA` environment variable, a `game-data` directory next to the
-executable (next to the AppImage file for AppImage builds), the Steam install
-of Deus Ex (`steamapps/common/Deus Ex` in the default Steam directories and
-their library folders), and finally the path given at configure time.
+> **Saves & Config:** Settings (`DeusEx.ini`, `User.ini`) and save files (`Save/`) are stored in `ux0:data/DXV/save/`. Your original game data folder is never modified. If you encounter any issues, `ux0:data/DXV/log.txt` contains runtime diagnostics.
 
-## Building
+---
 
-    $ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-    $ cmake --build build -j"$(nproc)"
+## Controls
 
-Options:
+### In-Game Gameplay
 
-- `-DSKIP_QA=ON` skips clang-format during the build.
-- `-DSKIP_UT=ON` skips building the unit tests.
+| Input | Action |
+| --- | --- |
+| **Left Stick** | Move / Strafe |
+| **Right Stick** | Look / Aim |
+| **R Trigger** | Fire / Attack / Primary Use |
+| **L Trigger** | Use / Interact / Pick Up / Open Door |
+| **Cross (`×`)** | Jump |
+| **Circle (`○`)** | Crouch / Duck |
+| **Square (`□`) — Tap** | Reload Weapon |
+| **Square (`□`) — Hold** | Cycle Ammo Type |
+| **Triangle (`△`)** | Toggle Selected Augmentation |
+| **D-Pad Up — Tap** | Put Held Item Away |
+| **D-Pad Up — Hold** | Drop Held Item |
+| **D-Pad Down** | Zoom (Weapon Scope / Binoculars) |
+| **D-Pad Right — Tap** | Next Belt Item |
+| **D-Pad Right — Hold** | Open **Belt Wheel** (select with **Right Stick**, release to equip) |
+| **D-Pad Left — Tap** | Select Next Augmentation |
+| **D-Pad Left — Hold** | Open **Augmentation Wheel** (select with **Right Stick**, release to toggle) |
+| **Select** | Open / Close Inventory (Persona Screen) |
+| **Start** | Pause Menu |
 
-`scripts/check-debian.sh` builds the project in clean Debian 12 and Debian 13
-containers with Docker.
+### Main Menu & Pause / Options / Save / Load Menus
 
-### Windows
+| Input | Action |
+| --- | --- |
+| **D-Pad** | Navigate menu items |
+| **L / R Triggers** | Step focus backward / forward |
+| **Cross (`×`)** | Confirm / Open Vita Keyboard on text boxes |
+| **Circle (`○`) / Start** | Back / Close Menu |
 
-Windows builds are cross-compiled with MinGW:
+### In-Game UI (Inventory, Dialogue, Computers/Hacking, ATMs, Keypads)
 
-    $ cmake -S . -B build-mingw -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-toolchain.cmake
-    $ cmake --build build-mingw -j"$(nproc)"
+| Input | Action |
+| --- | --- |
+| **D-Pad** | Move focus between UI elements (auto-snaps cursor) |
+| **L / R Triggers** | Step focus backward / forward |
+| **Left / Right Stick** | Free-move mouse cursor |
+| **Front Touchscreen** | Move cursor & tap to click |
+| **Cross (`×`)** | Left-click / Activate / Open Vita Keyboard on text fields |
+| **Square (`□`)** | Right-click (e.g. equip/use/drop in Inventory) |
+| **Select** | Toggle Inventory screen |
+| **Circle (`○`) / Start** | Close UI / Back |
 
-## Browser builds
+---
 
-Requires Emscripten and WebGL 2. The game data given at configure time is
-packaged into `index.data`, without the Windows binaries:
+## Build Guide
 
-    $ emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release -DSKIP_UT=ON -DDEUSEX_GAME_DATA="$PWD/demo-data"
-    $ cmake --build build-web --target deusex -j"$(nproc)"
-    $ python3 -m http.server -d build-web/bin 8000
+### Prerequisites
+- [VitaSDK](https://vitasdk.org/) installed and configured (`VITASDK` environment variable set, `$VITASDK/bin` on `PATH`).
+- **CMake 3.25+** and **Ninja** (or GNU Make).
+- VitaSDK packages installed via `vdpm`: `sdl2` and `mathneon` (included in standard VitaSDK installations).
 
-Then open `http://localhost:8000/`. The game data is LZ4 compressed
-and cached in IndexedDB after the first download, together with settings
-and saved games.
+### Building the VPK (Linux / macOS / MSYS2)
 
-## Running
+```bash
+cmake -S . -B build-vita -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DDX_VITA_GXM=ON \
+  -DSKIP_QA=ON \
+  -DSKIP_UT=ON
 
-    $ build/bin/deusex
+cmake --build build-vita -j"$(nproc)"
+```
 
-This starts at the title screen with the main menu. You can also specify a
-map to be loaded `build/bin/deusex 01_NYC_UNATCOIsland`, or a path
-to a `.dx` file.
+### Building the VPK (Windows PowerShell with MSYS2 VitaSDK)
 
-Controls, settings and saves live in `~/.local/share/deusex` (`%APPDATA%\deusex`
-on Windows): `DeusEx.ini` and `User.ini` are read from there when present
-and otherwise from the game `System` directory, changed settings are
-written there, and saved games are in `Save/`. The game data directory is
-never written to. Key bindings are the original ones from `User.ini`, for
-example keypad `+` for QuickSave and keypad `/` for QuickLoad.
+```powershell
+$env:VITASDK = "C:/msys64/usr/local/vitasdk"   # Adjust to your VitaSDK path
+$env:PATH = "$env:VITASDK/bin;C:/msys64/mingw64/bin;C:/msys64/usr/bin;" + $env:PATH
 
-## Multiplayer
+cmake -S . -B build-vita -G Ninja `
+  -DCMAKE_TOOLCHAIN_FILE="$env:VITASDK/share/vita.toolchain.cmake" `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DDX_VITA_GXM=ON `
+  -DSKIP_QA=ON `
+  -DSKIP_UT=ON
 
-To host, open Multiplayer in the main menu, pick LAN Game or Internet Game,
-then Host Game. To join, type the host's address (`192.168.1.20` or
-`192.168.1.20:7790`) into the IP Address field and press Join Game. The LAN
-screen lists games on the local network.
+cmake --build build-vita -j 8
+```
 
-Wont work with the original clients, OpenDE uses a new protocol. There is no
-master server either so the Internet list stays empty.
+When the build finishes, the packaged VPK is written to:
 
-From the CLI:
+```text
+build-vita/src/opende.vpk
+```
 
-    $ build/bin/deusex "DXMP_Smuggler?game=DeusEx.DeathMatchGame?listen?Bots=4?Speed=150"
-    $ build/bin/deusex 192.168.1.20:7790
+### Build Options
+- `-DDX_VITA_GXM=ON` *(default)*: Builds with the native `sceGxm` backend. Set to `OFF` only if you want to build against legacy `vitaGL`.
+- `-DSKIP_QA=ON`: Skips `clang-format` / QA checks during the build.
+- `-DSKIP_UT=ON`: Skips building desktop unit tests.
 
-Dedicated server:
+> Upstream desktop (Linux, Windows, macOS) and WebAssembly/Emscripten build targets from [OpenDE](https://github.com/jarmitage99/OpenDE) remain supported when configuring without the Vita toolchain file.
 
-    $ build/bin/deusex --server "DXMP_Smuggler?game=DeusEx.DeathMatchGame"
+---
 
-Servers use UDP port 7790, or `Port` in the `[URL]` section of `DeusEx.ini`,
-or `--port`. LAN discovery uses UDP port 8777 and the port after the game
-port.
+## Credits & Acknowledgements
 
-## Editor
+- **[OpenDE](https://github.com/jarmitage99/OpenDE)** by **jarmitage99** — the upstream open-source Deus Ex engine reimplementation that this Vita port is built upon.
+- Upstream engine/Unreal Engine 1 research & tooling pioneers:
+  - gildor
+  - dpJudas
+  - jmarshall
+  - AnthraX
+  - Marco888
+- The **VitaSDK** team and the PlayStation Vita homebrew community.
 
-    $ build/bin/deused 01_NYC_UNATCOIsland
-
-The editor is currently a work in progress. But it works!
-
-## UnrealScript compiler
-
-`ucc` exports and compiles UnrealScript, like the UCC that shipped with the
-original Deus Ex SDK. Sources and compiled packages live in
-`~/.local/share/deusex` and packages in `~/.local/share/deusex/System`
-are loaded in place of the shipped ones with the same name.
-
-To export the sources of a package:
-
-    $ build/bin/ucc batchexport DeusEx.u class uc ~/.local/share/deusex/DeusEx/Classes
-
-Compile:
-
-    $ build/bin/ucc make
-
-## Tests
-
-    $ build/bin/unit-tests
-
-Unit tests that need the game data are tagged `[data]`. You can run the ones
-that dont need game data with:
-
-    $ build/bin/unit-tests "~[data]"
-
-The `[net]` tests run a dedicated server and two `--headless` clients as
-separate processes, driven over stdin with `--control`. `DX_NET_LOSS`
-(percent) and `DX_NET_LAG` (milliseconds) simulate a bad link.
-
-## Thanks
-
-This project would not be possible without the incredible work from these
-legends:
-
-- gildor
-- dpJudas
-- jmarshall
-- AnthraX
-- Marco888
