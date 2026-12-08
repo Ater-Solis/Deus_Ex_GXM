@@ -4,28 +4,10 @@
 #include "render/gxm_device.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 
 namespace dx {
-    namespace {
-        int vitaCanvasFlushes = 0;
-        double vitaCanvasFlushMs = 0.0;
-    }
-
-    void vitaResetCanvasProf()
-    {
-        vitaCanvasFlushes = 0;
-        vitaCanvasFlushMs = 0.0;
-    }
-
-    void vitaReadCanvasProf(int& flushes, double& flushMs)
-    {
-        flushes = vitaCanvasFlushes;
-        flushMs = vitaCanvasFlushMs;
-    }
-
     GxmCanvas::GxmCanvas(GxmRenderDevice& deviceRef, GxmTextureCache& textureRef)
         : device(deviceRef)
         , textures(textureRef)
@@ -70,7 +52,6 @@ namespace dx {
         if (activeBuckets == 0) {
             return;
         }
-        auto tf0 = std::chrono::steady_clock::now();
         device.useShader();
         device.setViewProj(cachedOrtho);
         device.setPan(0, 0);
@@ -119,14 +100,11 @@ namespace dx {
             device.bindTexture(b.texture);
             device.draw(b.verts, b.primitive);
             b.verts.clear();
-            vitaCanvasFlushes++;
         }
         activeBuckets = 0;
         if (clipping) {
             device.disableScissor();
         }
-        auto tf1 = std::chrono::steady_clock::now();
-        vitaCanvasFlushMs += std::chrono::duration<double, std::milli>(tf1 - tf0).count();
     }
 
     void GxmCanvas::setClip(float x, float y, float w, float h)

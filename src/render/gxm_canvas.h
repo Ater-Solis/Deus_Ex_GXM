@@ -67,9 +67,6 @@ namespace dx {
         BatchBucket buckets[MaxBuckets] {};
         size_t activeBuckets = 0;
     };
-
-    void vitaResetCanvasProf();
-    void vitaReadCanvasProf(int& flushes, double& flushMs);
 }
 
 #endif

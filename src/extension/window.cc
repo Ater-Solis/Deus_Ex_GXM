@@ -12,16 +12,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
-#ifdef __vita__
-#include <psp2/io/fcntl.h>
-namespace dx {
-    void vitaResetCanvasProf();
-    void vitaReadCanvasProf(int& flushes, double& flushMs);
-}
-#endif
 
 namespace dx::extension {
     namespace {
@@ -1407,17 +1399,7 @@ namespace dx::extension {
         if (!fn) {
             return;
         }
-        extern bool vitaHudSampleFrameRef;
-        extern double vitaHudScriptMsRef;
-        auto ts0 = vitaHudSampleFrameRef ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         vm::Call call(this, fn);
-        call.obj(gc);
-        runVoid(call);
-        if (vitaHudSampleFrameRef) {
-            auto ts1 = std::chrono::steady_clock::now();
-            vitaHudScriptMsRef += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-        }
-        return;
 #else
         static const Name eventName("DrawWindow");
         vm::Call call(this, eventName);
@@ -1439,17 +1421,7 @@ namespace dx::extension {
         if (!fn) {
             return;
         }
-        extern bool vitaHudSampleFrameRef;
-        extern double vitaHudScriptMsRef;
-        auto ts0 = vitaHudSampleFrameRef ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         vm::Call call(this, fn);
-        call.obj(gc);
-        runVoid(call);
-        if (vitaHudSampleFrameRef) {
-            auto ts1 = std::chrono::steady_clock::now();
-            vitaHudScriptMsRef += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-        }
-        return;
 #else
         static const Name eventName("PostDrawWindow");
         vm::Call call(this, eventName);
@@ -2091,52 +2063,6 @@ namespace dx::extension {
             return cast<UWindow>(object);
         }
 
-#ifdef __vita__
-        struct VitaHudClassTime {
-            const char* name = nullptr;
-            double ms = 0.0;
-        };
-        struct VitaHudProf {
-            int frames = 0;
-            int winVisited = 0;
-            int winCulled = 0;
-            double layoutMs = 0.0;
-            double treeMs = 0.0;
-            int topCount = 0;
-            VitaHudClassTime top[64] {};
-        };
-        static VitaHudProf vitaHudProf {};
-    }
-    bool vitaHudSampleFrameRef = false;
-    double vitaHudScriptMsRef = 0.0;
-    namespace {
-
-        void vitaHudAddClassTime(const char* name, double ms)
-        {
-            if (!name) {
-                return;
-            }
-            for (int i = 0; i < vitaHudProf.topCount; i++) {
-                if (vitaHudProf.top[i].name == name) {
-                    vitaHudProf.top[i].ms += ms;
-                    return;
-                }
-            }
-            if (vitaHudProf.topCount < 64) {
-                vitaHudProf.top[vitaHudProf.topCount++] = { name, ms };
-            }
-        }
-
-        void vitaHudLog(const char* msg, int len)
-        {
-            SceUID fd = sceIoOpen("ux0:data/DXV/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
-            if (fd >= 0) {
-                sceIoWrite(fd, msg, static_cast<SceSize>(len));
-                sceIoClose(fd);
-            }
-        }
-#endif
-
         void drawTree(UWindow* window, float offsetX, float offsetY)
         {
             if (!window->visible() || window->destroyed) {
@@ -2152,25 +2078,11 @@ namespace dx::extension {
                 gc->pushClip(offsetX, offsetY, window->width(), window->height());
             }
             if (clipped && (gc->clipRight <= gc->clipLeft || gc->clipBottom <= gc->clipTop)) {
-#ifdef __vita__
-                vitaHudProf.winCulled++;
-#endif
                 gc->popClip();
                 return;
             }
-#ifdef __vita__
-            vitaHudProf.winVisited++;
-            auto tw0 = vitaHudSampleFrameRef ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-#endif
             gc->resetState(window, offsetX, offsetY);
             window->drawWindow(gc);
-#ifdef __vita__
-            if (vitaHudSampleFrameRef) {
-                auto tw1 = std::chrono::steady_clock::now();
-                double ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
-                vitaHudAddClassTime(window->cls ? window->cls->name.c_str() : "Window", ms);
-            }
-#endif
             UWindow* child = window->firstChild();
             while (child) {
                 UWindow* following = child->nextSibling();
@@ -2180,14 +2092,8 @@ namespace dx::extension {
             if (!window->destroyed) {
 #ifdef __vita__
                 if (getVitaWindowFns(window).postDrawFn) {
-                    auto tp0 = vitaHudSampleFrameRef ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
                     gc->resetState(window, offsetX, offsetY);
                     window->postDrawWindow(gc);
-                    if (vitaHudSampleFrameRef) {
-                        auto tp1 = std::chrono::steady_clock::now();
-                        double ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-                        vitaHudAddClassTime(window->cls ? window->cls->name.c_str() : "Window", ms);
-                    }
                 }
 #else
                 gc->resetState(window, offsetX, offsetY);
@@ -2211,14 +2117,7 @@ namespace dx::extension {
             s.viewportHeight = canvas.height();
             Canvas2D* previous = s.canvas;
             s.canvas = &canvas;
-#ifdef __vita__
-            vitaHudSampleFrameRef = ((vitaHudProf.frames & 7) == 0);
-            auto th0 = std::chrono::steady_clock::now();
-#endif
             rootWindow->updateLayout();
-#ifdef __vita__
-            auto th1 = std::chrono::steady_clock::now();
-#endif
             float scale = virtualScale();
             gc->resetClip(0, 0, canvas.width() / scale, canvas.height() / scale);
             UObject* raw = rootwindow::rawBackground(rootWindow);
@@ -2231,41 +2130,6 @@ namespace dx::extension {
                 gc->drawStretched(0, 0, canvas.width() / scale, canvas.height() / scale, 0, 0, w > 0 ? w : textureWidth(raw), h > 0 ? h : textureHeight(raw), raw);
             }
             drawTree(rootWindow, 0, 0);
-#ifdef __vita__
-            auto th2 = std::chrono::steady_clock::now();
-            vitaHudProf.layoutMs += std::chrono::duration<double, std::milli>(th1 - th0).count();
-            vitaHudProf.treeMs += std::chrono::duration<double, std::milli>(th2 - th1).count();
-            vitaHudProf.frames++;
-            if (vitaHudProf.frames >= 60) {
-                std::sort(vitaHudProf.top, vitaHudProf.top + vitaHudProf.topCount,
-                    [](const VitaHudClassTime& a, const VitaHudClassTime& b) { return a.ms > b.ms; });
-                char buf[512];
-                double inv = 1.0 / static_cast<double>(vitaHudProf.frames);
-                int gxmFlushes = 0;
-                double gxmFlushMs = 0.0;
-                dx::vitaReadCanvasProf(gxmFlushes, gxmFlushMs);
-                dx::vitaResetCanvasProf();
-                int n = std::snprintf(buf, sizeof(buf), "[HUD-TREE] avg(60f): layout=%.1fms tree=%.1fms (script=%.1f gxm=%.1f fl=%d win=%d cull=%d)",
-                    vitaHudProf.layoutMs * inv, vitaHudProf.treeMs * inv,
-                    vitaHudScriptMsRef * inv * 8.0, gxmFlushMs * inv, gxmFlushes / vitaHudProf.frames,
-                    vitaHudProf.winVisited / vitaHudProf.frames, vitaHudProf.winCulled / vitaHudProf.frames);
-                vitaHudScriptMsRef = 0.0;
-                int lim = std::min(vitaHudProf.topCount, 5);
-                if (n > 0 && lim > 0) {
-                    n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " | top:");
-                    for (int k = 0; k < lim && n < static_cast<int>(sizeof(buf)) - 48; k++) {
-                        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %s=%.1f",
-                            vitaHudProf.top[k].name, vitaHudProf.top[k].ms * inv * 8.0);
-                    }
-                }
-                if (n > 0 && n < static_cast<int>(sizeof(buf)) - 2) {
-                    buf[n++] = '\n';
-                    buf[n] = '\0';
-                }
-                vitaHudLog(buf, std::min<int>(n, static_cast<int>(sizeof(buf) - 1)));
-                vitaHudProf = {};
-            }
-#endif
 #ifdef __vita__
             if (rootWindow->isCursorVisible()) {
                 if (UWindow* focus = rootWindow->focusWindow()) {

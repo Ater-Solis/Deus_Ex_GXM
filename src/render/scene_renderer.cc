@@ -3691,7 +3691,7 @@ namespace dx {
         }
         bool canCacheStatic = !hasBlend
             && !(doLod && vertexSubset < modelVerts && mesh->frameVerts > 160)
-            && (actor::AnimRate(animSource) == 0.0f || mesh->frameVerts <= 64);
+            && (actor::AnimRate(animSource) == 0.0f);
 
         // Fast-path for repeated same-frame static proxy draws (e.g. 30-80 segments of one LaserProxy/ParticleProxy):
         // skips gpuMeshCache hash lookup, zone/ambient lookup, and skin/texture resolution on segments 2..N.
@@ -3772,7 +3772,7 @@ namespace dx {
             int32_t qFrame = static_cast<int32_t>(std::lround(animState.frame * 64.0f));
             GpuMeshKey key { mesh, animState.sequence.index(), qFrame };
             auto it = gpuMeshCache.find(key);
-            if (it == gpuMeshCache.end() && gpuMeshCache.size() < 384) {
+            if (it == gpuMeshCache.end() && gpuMeshCache.size() < 1024) {
                 std::vector<Vector>& pose = scratchPose;
                 std::vector<Vector>& normals = scratchNormals;
                 mesh->animatedPose(animState, poseCaches[{ animSource, mesh }], pose, mesh->frameVerts);
@@ -3854,9 +3854,9 @@ namespace dx {
             }
         }
 #ifdef DX_VITA_GXM
-        else if (!dx::gxm::inOffscreenScene() && (!doLod || vertexSubset >= modelVerts)) {
-            // Animated first-person weapon overlay: pose in local space and stream to GPU vitaMeshVert
-            // so world transform, 4-light shading, and envmap run in SGX543 hardware instead of Core 0 CPU.
+        else if ((!dx::gxm::inOffscreenScene() || mesh->frameVerts <= 64) && (!doLod || vertexSubset >= modelVerts)) {
+            // Animated first-person weapon overlay or small animated mesh/proxy: pose in local space and stream
+            // to GPU vitaMeshVert so world transform, 4-light shading, and envmap run in SGX543 hardware.
             std::vector<Vector>& pose = scratchPose;
             std::vector<Vector>& normals = scratchNormals;
             mesh->animatedPose(animState, poseCaches[{ animSource, mesh }], pose, mesh->frameVerts);
@@ -6592,21 +6592,25 @@ namespace dx {
             if (!inFrustum(view, loc, radius)) {
                 continue;
             }
-            if (entry.cachedLeaf == -2 || loc.x != entry.lastLoc.x || loc.y != entry.lastLoc.y || loc.z != entry.lastLoc.z) {
-                entry.lastLoc = loc;
-                entry.cachedLeaf = pointLeaf(loc);
-            }
-            if (entry.cachedLeaf >= 0 && static_cast<size_t>(entry.cachedLeaf) < leafCount) {
-                if (leafSt[static_cast<size_t>(entry.cachedLeaf)] != curStamp) {
-                    if ((!(rflags & (1 | 2)) && radius <= 96.0f && distSq >= 400.0f * 400.0f) || (isPortal && !(rflags & 1))) {
-                        continue;
-                    }
-                    if (!sphereReachesVisible(view, loc, radius, entry.cachedLeaf)) {
-                        continue;
-                    }
+            // Bypass 1-frame-lagged BSP leaf occlusion for nearby actors (already zone + frustum culled)
+            // so meshes never pop in when sprinting around boxes, staircases, or wall corners.
+            if (isPortal || distSq >= 450.0f * 450.0f) {
+                if (entry.cachedLeaf == -2 || loc.x != entry.lastLoc.x || loc.y != entry.lastLoc.y || loc.z != entry.lastLoc.z) {
+                    entry.lastLoc = loc;
+                    entry.cachedLeaf = pointLeaf(loc);
                 }
-            } else if (!sphereReachesVisible(view, loc, radius, entry.cachedLeaf)) {
-                continue;
+                if (entry.cachedLeaf >= 0 && static_cast<size_t>(entry.cachedLeaf) < leafCount) {
+                    if (leafSt[static_cast<size_t>(entry.cachedLeaf)] != curStamp) {
+                        if ((!(rflags & (1 | 2)) && radius <= 96.0f && distSq >= 450.0f * 450.0f) || (isPortal && !(rflags & 1))) {
+                            continue;
+                        }
+                        if (!sphereReachesVisible(view, loc, radius + 32.0f, entry.cachedLeaf)) {
+                            continue;
+                        }
+                    }
+                } else if (!sphereReachesVisible(view, loc, radius + 32.0f, entry.cachedLeaf)) {
+                    continue;
+                }
             }
             candidates.push_back(actor);
         }
@@ -6743,7 +6747,7 @@ namespace dx {
             float movedSq = (view.location - asyncVis.eye).sizeSquared();
             float dotFwd = view.axes.xAxis.dot(asyncVis.fwd);
             // Only skip async recompute when camera is essentially stationary
-            if (movedSq < 8.0f * 8.0f && dotFwd > 0.999f) {
+            if (movedSq < 3.0f * 3.0f && dotFwd > 0.999f) {
                 return;
             }
         }
@@ -7343,8 +7347,8 @@ namespace dx {
                     asyncVis.active = false;
                 }
                 if (!asyncVis.active && asyncVis.ready && asyncVis.result && asyncVis.model == levelData.model && asyncVis.zoneMask == view.zoneMask
-                    && (view.location - asyncVis.eye).sizeSquared() < 80.0f * 80.0f
-                    && view.axes.xAxis.dot(asyncVis.fwd) > 0.945f) {
+                    && (view.location - asyncVis.eye).sizeSquared() < 56.0f * 56.0f
+                    && view.axes.xAxis.dot(asyncVis.fwd) > 0.91f) {
                     view.visibility = asyncVis.result;
                     vitaVisCache.model = levelData.model;
                     vitaVisCache.zoneMask = view.zoneMask;
@@ -7354,15 +7358,15 @@ namespace dx {
                     vitaVisCache.visibility = asyncVis.result;
                     usedAsync = true;
                 } else if (asyncVis.active && vitaVisCache.visibility && vitaVisCache.model == levelData.model && vitaVisCache.zoneMask == view.zoneMask
-                    && (view.location - vitaVisCache.eye).sizeSquared() < 96.0f * 96.0f
-                    && view.axes.xAxis.dot(vitaVisCache.fwd) > 0.93f) {
+                    && (view.location - vitaVisCache.eye).sizeSquared() < 72.0f * 72.0f
+                    && view.axes.xAxis.dot(vitaVisCache.fwd) > 0.90f) {
                     view.visibility = vitaVisCache.visibility;
                     usedAsync = true;
                 } else {
                     waitAsyncOcclusion();
                     if (asyncVis.ready && asyncVis.result && asyncVis.model == levelData.model && asyncVis.zoneMask == view.zoneMask
-                        && (view.location - asyncVis.eye).sizeSquared() < 80.0f * 80.0f
-                        && view.axes.xAxis.dot(asyncVis.fwd) > 0.945f) {
+                        && (view.location - asyncVis.eye).sizeSquared() < 56.0f * 56.0f
+                        && view.axes.xAxis.dot(asyncVis.fwd) > 0.91f) {
                         view.visibility = asyncVis.result;
                         vitaVisCache.model = levelData.model;
                         vitaVisCache.zoneMask = view.zoneMask;
