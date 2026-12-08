@@ -409,8 +409,11 @@ namespace dx {
                         uint32_t& altId = proceduralAltIds[texture];
                         if (info.width == asyncProc.readyW && info.height == asyncProc.readyH && info.masked == asyncProc.readyMasked) {
                             if (altId == 0) {
-                                altId = createTexture16(info.width, info.height, info.masked, true, false, asyncProc.readyPacked.data());
-                                std::swap(info.id, altId);
+                                uint32_t newId = createTexture16(info.width, info.height, info.masked, true, false, asyncProc.readyPacked.data());
+                                if (newId != 0) {
+                                    altId = newId;
+                                    std::swap(info.id, altId);
+                                }
                             } else {
                                 std::swap(info.id, altId);
                                 updateTexture16(info.id, info.width, info.height, asyncProc.readyPacked.data());
@@ -500,8 +503,11 @@ namespace dx {
             uint32_t& altId = proceduralAltIds[texture];
             if (info.id != 0 && info.width == width && info.height == height && info.masked == masked) {
                 if (altId == 0) {
-                    altId = createTexture16(width, height, masked, true, false, packed.data());
-                    std::swap(info.id, altId);
+                    uint32_t newId = createTexture16(width, height, masked, true, false, packed.data());
+                    if (newId != 0) {
+                        altId = newId;
+                        std::swap(info.id, altId);
+                    }
                 } else {
                     std::swap(info.id, altId);
                     updateTexture16(info.id, width, height, packed.data());

@@ -1132,7 +1132,14 @@ namespace dx {
         if (actor::StandingCount(a) && !test) {
             Rotator oldRotation = actor::Rotation(a);
             int32_t deltaYaw = rotation.yaw - oldRotation.yaw;
-            for (UObject* other : std::vector<UObject*>(actors)) {
+            std::vector<UObject*> riders;
+            for (size_t i = firstDynamicActor; i < actors.size(); i++) {
+                UObject* other = actors[i];
+                if (other && !other->destroyed && actor::Base(other) == a) {
+                    riders.push_back(other);
+                }
+            }
+            for (UObject* other : riders) {
                 if (!other || other->destroyed || actor::Base(other) != a) {
                     continue;
                 }

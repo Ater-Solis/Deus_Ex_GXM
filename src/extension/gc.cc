@@ -643,6 +643,7 @@ namespace dx::extension {
             }
         }
         uint8_t halign = gc::HAlign(this);
+        BlendStyle style = textStyle();
         forEachLine(context, text, wrap, [&](const ParsedLine& line, TextState state) {
             float x = offsetX + destX;
             if (halign == HALIGN_Center) {
@@ -661,7 +662,6 @@ namespace dx::extension {
                 Glyph g = glyphOf(font, c);
                 if (g.texture && g.width > 0 && g.height > 0) {
                     const Color& col = state.useColor ? state.color : context.textColor;
-                    BlendStyle style = textStyle();
                     drawTile(g.texture, std::trunc(x + 0.1f), std::trunc(y + 0.1f), g.width, g.height, g.u, g.v, g.width, g.height, col, style, false);
                     if (state.underline && gc::underlineHeight(this) > 0) {
                         static UObject* solid = nullptr;
@@ -699,6 +699,7 @@ namespace dx::extension {
         state.color = row.color;
         float x = offsetX + destX;
         float y = offsetY + destY;
+        BlendStyle style = textStyle();
         size_t pos = row.start;
         while (char c = nextChar(context, text, pos, row.end, state)) {
             UObject* font = stateFont(context, state);
@@ -708,7 +709,6 @@ namespace dx::extension {
             Glyph g = glyphOf(font, c);
             if (g.texture && g.width > 0 && g.height > 0) {
                 const Color& col = state.useColor ? state.color : context.textColor;
-                BlendStyle style = textStyle();
                 drawTile(g.texture, std::trunc(x + 0.1f), std::trunc(y + 0.1f), g.width, g.height, g.u, g.v, g.width, g.height, col, style, false);
                 if (state.underline && gc::underlineHeight(this) > 0) {
                     static UObject* solid = nullptr;

@@ -1287,8 +1287,20 @@ namespace {
 #ifdef __vita__
             {
                 size_t evictedBytes = 0;
+                size_t reclaimedTransient = 0;
+                dx::UObject* transientPkg = dx::objects::packageObject(dx::Name("Transient"));
                 for (dx::UObject* obj : dx::objects::all()) {
                     if (!obj) {
+                        continue;
+                    }
+                    if (obj->destroyed && obj->data && obj->outermost() == transientPkg) {
+                        if (obj->cls) {
+                            reclaimedTransient += obj->cls->size;
+                            obj->cls->destroyValue(obj->data);
+                        }
+                        delete[] obj->data;
+                        obj->data = nullptr;
+                        obj->stateFrame.reset();
                         continue;
                     }
                     if (auto* snd = dx::cast<dx::USound>(obj)) {
@@ -1320,7 +1332,8 @@ namespace {
                         }
                     }
                 }
-                vitaLog("openMap: evicted %.1fMB lazy resource data\n", evictedBytes / (1024.0 * 1024.0));
+                vitaLog("openMap: evicted %.1fMB lazy resource data, reclaimed %.1fMB transient data\n",
+                    evictedBytes / (1024.0 * 1024.0), reclaimedTransient / (1024.0 * 1024.0));
             }
             vitaLogMem("after unloadPackage");
 #endif

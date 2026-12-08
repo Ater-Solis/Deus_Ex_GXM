@@ -395,7 +395,25 @@ namespace dx {
         if (actor::bUnlit(self)) {
             light = 1.0;
         } else {
+#ifdef __vita__
+            static const World* cachedLightWorld = nullptr;
+            static uint64_t cachedLightVer = 0;
+            static std::vector<UObject*> cachedLights;
+            World& w = world();
+            if (cachedLightWorld != &w || cachedLightVer != w.actorsVersion) {
+                cachedLightWorld = &w;
+                cachedLightVer = w.actorsVersion;
+                cachedLights.clear();
+                for (UObject* a : w.actors) {
+                    if (alive(a) && actor::LightType(a) != 0 && actor::LightBrightness(a) != 0) {
+                        cachedLights.push_back(a);
+                    }
+                }
+            }
+            for (UObject* a : cachedLights) {
+#else
             for (UObject* a : world().actors) {
+#endif
                 if (!alive(a) || actor::LightType(a) == 0 || actor::LightBrightness(a) == 0 || a == self) {
                     continue;
                 }

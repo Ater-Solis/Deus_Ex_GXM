@@ -252,6 +252,10 @@ namespace dx {
 #ifdef __vita__
             uint32_t staticVao = 0;
             int32_t staticCount = 0;
+#ifdef DX_VITA_GXM
+            float gpuParam2 = 0.0f;
+            float gpuParam3 = 0.0f;
+#endif
 #endif
         };
 
@@ -270,6 +274,10 @@ namespace dx {
             uint64_t lightFrame = 0;
             Vector lightLoc;
             uint32_t staticHits = 0;
+#ifdef DX_VITA_GXM
+            bool gpuLocal = false;
+            GpuMeshUniforms gpuUniforms {};
+#endif
 #endif
             MeshTransform transform;
             Name sequence;

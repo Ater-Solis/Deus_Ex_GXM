@@ -890,10 +890,16 @@ namespace dx {
         }
         UObject* transientPkg = objects::packageObject(Name("Transient"));
         UClass* actorClass = engineClasses().actor;
+        std::unordered_set<UObject*> liveObjects;
+        const auto& allObjs = objects::all();
+        liveObjects.reserve(allObjs.size());
+        for (UObject* o : allObjs) {
+            liveObjects.insert(o);
+        }
         std::deque<UObject*> queue;
         std::unordered_set<UObject*> visited;
         auto enqueue = [&](UObject* obj) {
-            if (!obj || obj->destroyed || obj->isA(actorClass)) {
+            if (!obj || !liveObjects.count(obj) || obj->destroyed || !obj->cls || obj->isA(actorClass)) {
                 return;
             }
             if (visited.insert(obj).second) {
@@ -930,6 +936,10 @@ namespace dx {
                     size_t offset = property->offset + static_cast<size_t>(i) * property->elementSize();
                     UObject*& child = *reinterpret_cast<UObject**>(obj->data + offset);
                     if (!child) {
+                        continue;
+                    }
+                    if (!liveObjects.count(child) || child->destroyed || !child->cls) {
+                        child = nullptr;
                         continue;
                     }
                     if (child->isA(actorClass)) {

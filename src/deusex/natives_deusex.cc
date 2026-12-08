@@ -671,6 +671,75 @@ namespace dx {
             }
         }
 
+        struct LaserOffsets {
+            UProperty* array = nullptr;
+            size_t elemSize = 0;
+            size_t bActive = 0;
+            size_t numSegments = 0;
+            size_t location = 0;
+            size_t rotation = 0;
+            size_t length = 0;
+            size_t proxy = 0;
+            size_t prevLoc = 0;
+            size_t prevRand = 0;
+            size_t bRandomBeam = 0;
+            size_t savedLoc = 0;
+            size_t savedRot = 0;
+            size_t nextItem = 0;
+        };
+
+        const LaserOffsets& laserOffsets(UObject* object)
+        {
+            static UClass* lastCls = nullptr;
+            static LaserOffsets lastOff;
+            if (object->cls == lastCls && lastOff.array) {
+                return lastOff;
+            }
+            static std::unordered_map<UClass*, LaserOffsets> cache;
+            LaserOffsets& o = cache[object->cls];
+            if (!o.array) {
+                o.array = object->cls->findProperty(Name("Beams"));
+                o.elemSize = o.array->elementSize();
+                UStruct* st = o.array->structType;
+                o.bActive = st->findProperty(Name("bActive"))->offset;
+                o.numSegments = st->findProperty(Name("numSegments"))->offset;
+                o.location = st->findProperty(Name("Location"))->offset;
+                o.rotation = st->findProperty(Name("Rotation"))->offset;
+                o.length = st->findProperty(Name("Length"))->offset;
+                o.proxy = object->cls->findProperty(Name("proxy"))->offset;
+                o.prevLoc = object->cls->findProperty(Name("prevLoc"))->offset;
+                o.prevRand = object->cls->findProperty(Name("prevRand"))->offset;
+                o.bRandomBeam = object->cls->findProperty(Name("bRandomBeam"))->offset;
+                o.savedLoc = object->cls->findProperty(Name("savedLoc"))->offset;
+                o.savedRot = object->cls->findProperty(Name("savedRot"))->offset;
+                o.nextItem = object->cls->findProperty(Name("nextItem"))->offset;
+            }
+            lastCls = object->cls;
+            lastOff = o;
+            return o;
+        }
+
+        bool setVisualProxyTransform(World& world, UObject* proxy, UObject* owner, const Vector& loc, const Rotator* rot)
+        {
+            if (!actor::bCollideActors(proxy) && !actor::bBlockActors(proxy) && !actor::bBlockPlayers(proxy)
+                && !actor::bCollideWorld(proxy) && !actor::bDeleteMe(proxy)) {
+                actor::Location(proxy) = loc;
+                if (rot) {
+                    actor::Rotation(proxy) = *rot;
+                }
+                if (owner && owner->data) {
+                    region(proxy) = region(owner);
+                }
+                return true;
+            }
+            bool ok = world.farMoveActor(proxy, loc, false, false);
+            if (ok && rot) {
+                CheckResult hit;
+                world.moveActor(proxy, {}, *rot, hit, false, false, false, false);
+            }
+            return ok;
+        }
+
         UObject* particleCurrentItem(World& world, UObject* iterator, int32_t index)
         {
             const ParticleOffsets& p = particleOffsets(iterator);
@@ -680,7 +749,7 @@ namespace dx {
                 if (*reinterpret_cast<uint32_t*>(elem + p.bActive)) {
                     actor::DrawScale(proxy) = *reinterpret_cast<float*>(elem + p.drawScale);
                     actor::ScaleGlow(proxy) = *reinterpret_cast<float*>(elem + p.scaleGlow);
-                    if (world.farMoveActor(proxy, *reinterpret_cast<const Vector*>(elem + p.location), false, false)) {
+                    if (setVisualProxyTransform(world, proxy, iterator->outer, *reinterpret_cast<const Vector*>(elem + p.location), nullptr)) {
                         return proxy;
                     }
                     deleteParticle(iterator, index);
@@ -691,33 +760,40 @@ namespace dx {
 
         UObject* laserCurrentItem(World& world, UObject* iterator, int32_t index, int32_t maxItems)
         {
-            UObject* proxy = *reinterpret_cast<UObject**>(field(iterator, "proxy"));
+            const LaserOffsets& l = laserOffsets(iterator);
+            UObject* proxy = *reinterpret_cast<UObject**>(iterator->data + l.proxy);
             if (!proxy) {
                 return iterator->outer;
             }
-            const ElementLayout& beams = elementLayout(iterator, "Beams");
+            uint8_t* beamsBase = iterator->data + l.array->offset;
             int32_t end = 0;
             int32_t selected = 0;
-            for (int32_t b = 0; b < beams.array->arrayDim; b++) {
-                if (beams.at<uint32_t>(iterator, b, "bActive")) {
-                    end += beams.at<int32_t>(iterator, b, "numSegments");
+            for (int32_t b = 0; b < l.array->arrayDim; b++) {
+                uint8_t* elem = beamsBase + static_cast<size_t>(b) * l.elemSize;
+                if (*reinterpret_cast<uint32_t*>(elem + l.bActive)) {
+                    end += *reinterpret_cast<int32_t*>(elem + l.numSegments);
                     if (index < end) {
                         selected = b;
                         break;
                     }
                 }
             }
-            int32_t segments = beams.at<int32_t>(iterator, selected, "numSegments");
+            uint8_t* selElem = beamsBase + static_cast<size_t>(selected) * l.elemSize;
+            int32_t segments = *reinterpret_cast<int32_t*>(selElem + l.numSegments);
+            if (segments <= 0 || maxItems <= 0) {
+                return proxy;
+            }
             float t = std::clamp(1.0f - static_cast<float>(end - index) / static_cast<float>(segments), 0.0f, 1.0f);
-            Rotator rotation = beams.at<Rotator>(iterator, selected, "Rotation");
-            Vector point = beams.at<Vector>(iterator, selected, "Location") + rotationVector(rotation) * (t * beams.at<float>(iterator, selected, "Length"));
-            Vector& prevLoc = *reinterpret_cast<Vector*>(field(iterator, "prevLoc"));
-            Vector& prevRand = *reinterpret_cast<Vector*>(field(iterator, "prevRand"));
-            if (*reinterpret_cast<uint32_t*>(field(iterator, "bRandomBeam"))) {
+            Rotator rotation = *reinterpret_cast<Rotator*>(selElem + l.rotation);
+            Vector point = *reinterpret_cast<Vector*>(selElem + l.location)
+                + rotationVector(rotation) * (t * *reinterpret_cast<float*>(selElem + l.length));
+            Vector& prevLoc = *reinterpret_cast<Vector*>(iterator->data + l.prevLoc);
+            Vector& prevRand = *reinterpret_cast<Vector*>(iterator->data + l.prevRand);
+            if (*reinterpret_cast<uint32_t*>(iterator->data + l.bRandomBeam)) {
                 Vector v;
                 do {
                     v = { 2.0f * particleRandom() - 1.0f, 2.0f * particleRandom() - 1.0f, 2.0f * particleRandom() - 1.0f };
-                } while (v.sizeSquared() > 1.0f);
+                } while (v.sizeSquared() > 1.0f || v.sizeSquared() < 1e-6f);
                 Vector n = v / v.size();
                 point = point + n + prevRand;
                 Vector q = (point - prevLoc) + point;
@@ -725,19 +801,16 @@ namespace dx {
                 prevLoc = q;
                 prevRand = n;
             }
-            CheckResult hit;
-            world.farMoveActor(proxy, point, false, false);
-            world.moveActor(proxy, {}, rotation, hit, false, false, false, false);
-            Vector& savedLoc = *reinterpret_cast<Vector*>(field(iterator, "savedLoc"));
-            Rotator& savedRot = *reinterpret_cast<Rotator*>(field(iterator, "savedRot"));
-            int32_t& nextItem = *reinterpret_cast<int32_t*>(field(iterator, "nextItem"));
+            setVisualProxyTransform(world, proxy, iterator->outer, point, &rotation);
+            Vector& savedLoc = *reinterpret_cast<Vector*>(iterator->data + l.savedLoc);
+            Rotator& savedRot = *reinterpret_cast<Rotator*>(iterator->data + l.savedRot);
+            int32_t& nextItem = *reinterpret_cast<int32_t*>(iterator->data + l.nextItem);
             if (savedLoc == actor::Location(iterator->outer) && static_cast<float>(nextItem) / static_cast<float>(maxItems) > particleRandom()) {
                 savedLoc = point;
                 savedRot = rotation;
             }
             if (++nextItem == maxItems) {
-                world.farMoveActor(proxy, savedLoc, false, false);
-                world.moveActor(proxy, {}, savedRot, hit, false, false, false, false);
+                setVisualProxyTransform(world, proxy, iterator->outer, savedLoc, &savedRot);
             }
             return proxy;
         }

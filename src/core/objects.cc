@@ -548,26 +548,75 @@ namespace dx {
                 return;
             }
 #ifdef __vita__
+            vm::clearVitaFunctionCache();
             UObject* pkgObj = it->second->packageObject;
             if (pkgObj) {
                 // Remove any queued pending loads belonging to this package
                 reg.pending.erase(std::remove_if(reg.pending.begin(), reg.pending.end(), [pkgObj](UObject* obj) {
                     return obj && obj->outermost() == pkgObj;
                 }), reg.pending.end());
-                // Collect and free all UObjects owned by this map package (actors, UModel, ULevel, UPolys, etc.)
-                std::vector<UObject*> toFree;
+                // Free heavy payload buffers (BSP models, lightmaps, polys, texture mips, sounds, actor property blobs)
+                // while keeping UObject shells & pkgObj alive so lingering outer/UObject* references can never dangle.
+                auto releaseVec = [](auto& v) {
+                    using V = std::decay_t<decltype(v)>;
+                    V().swap(v);
+                };
                 for (UObject*& slot : reg.table) {
                     if (slot == pkgObj) {
+                        pkgObj->destroyed = true;
                         slot = nullptr;
                     } else if (slot && slot->outermost() == pkgObj) {
-                        toFree.push_back(slot);
+                        UObject* obj = slot;
                         slot = nullptr;
+                        obj->destroyed = true;
+                        obj->linker = nullptr;
+                        obj->exportRef = 0;
+                        obj->stateFrame.reset();
+                        if (obj->data) {
+                            if (obj->cls) {
+                                obj->cls->destroyValue(obj->data);
+                            }
+                            delete[] obj->data;
+                            obj->data = nullptr;
+                        }
+                        if (auto* model = cast<UModel>(obj)) {
+                            releaseVec(model->vectors);
+                            releaseVec(model->points);
+                            releaseVec(model->nodes);
+                            releaseVec(model->surfs);
+                            releaseVec(model->verts);
+                            releaseVec(model->zones);
+                            releaseVec(model->lightMaps);
+                            releaseVec(model->lightBits);
+                            releaseVec(model->nodeBounds);
+                            releaseVec(model->leafHulls);
+                            releaseVec(model->leaves);
+                            releaseVec(model->lights);
+                            model->polys = nullptr;
+                        } else if (auto* polys = cast<UPolys>(obj)) {
+                            releaseVec(polys->polys);
+                        } else if (auto* lvl = cast<ULevel>(obj)) {
+                            releaseVec(lvl->actors);
+                            releaseVec(lvl->reachSpecs);
+                            releaseVec(lvl->travelInfo);
+                            lvl->model = nullptr;
+                        } else if (auto* tex = cast<UTexture>(obj)) {
+                            for (TextureMip& m : tex->mips) {
+                                releaseVec(m.data);
+                                m.lazyPackage = nullptr;
+                                m.lazySize = 0;
+                            }
+                        } else if (auto* snd = cast<USound>(obj)) {
+                            releaseVec(snd->bytes);
+                            snd->lazyPackage = nullptr;
+                            snd->lazySize = 0;
+                        } else if (auto* mus = cast<UMusic>(obj)) {
+                            releaseVec(mus->bytes);
+                            mus->lazyPackage = nullptr;
+                            mus->lazySize = 0;
+                        }
                     }
                 }
-                for (UObject* obj : toFree) {
-                    delete obj;
-                }
-                delete pkgObj;
             }
             it->second->releaseFileBytes();
             reg.linkers.erase(it);

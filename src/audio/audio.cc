@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -79,6 +80,9 @@ namespace dx::audio {
             float pitch = 1;
             float doppler = 1;
             float obstruction = 0;
+#ifdef __vita__
+            bool lastObstructed = false;
+#endif
             int32_t level = 0;
             int32_t pan = CenterPan;
             bool attenuate = true;
@@ -139,6 +143,7 @@ namespace dx::audio {
             AudioMutex() { handle = SDL_CreateMutex(); }
             ~AudioMutex() { if (handle) SDL_DestroyMutex(handle); }
             void lock() { if (handle) SDL_LockMutex(handle); }
+            bool try_lock() { return !handle || SDL_TryLockMutex(handle) == 0; }
             void unlock() { if (handle) SDL_UnlockMutex(handle); }
         };
 #else
@@ -527,9 +532,12 @@ namespace dx::audio {
             if (s.sdlMixBuffer.size() < frames * 2) {
                 s.sdlMixBuffer.resize(frames * 2);
             }
-            {
+            size_t done = 0;
+            while (done < frames) {
+                size_t chunk = std::min<size_t>(256, frames - done);
                 std::lock_guard<AudioMutex> lock(s.mutex);
-                mixAll(s, s.sdlMixBuffer.data(), frames);
+                mixAll(s, s.sdlMixBuffer.data() + done * 2, chunk);
+                done += chunk;
             }
             int16_t* dst = reinterpret_cast<int16_t*>(stream);
             for (size_t i = 0; i < frames * 2; i++) {
@@ -639,9 +647,76 @@ namespace dx::audio {
             return false;
         }
 
+#ifdef __vita__
+        std::vector<UObject*> vitaAmbientActors;
+        size_t vitaAmbientActorCount = 0;
+        uint32_t vitaAmbientRebuildTick = 0;
+#endif
+
         void updateAmbient(State& s, World* world, bool realtime)
         {
             if (realtime) {
+#ifdef __vita__
+                bool needRebuild = (world->actors.size() != vitaAmbientActorCount)
+                    || ((vitaAmbientRebuildTick++ & 31u) == 0u);
+                if (needRebuild) {
+                    vitaAmbientActors.clear();
+                    vitaAmbientActorCount = world->actors.size();
+                    for (UObject* actor : world->actors) {
+                        if (!actor || actor->destroyed || !actor->data) {
+                            continue;
+                        }
+                        if (actor::AmbientSound(actor)) {
+                            vitaAmbientActors.push_back(actor);
+                        }
+                    }
+                }
+                std::vector<UObject*> playingAmbients;
+                {
+                    std::unique_lock<AudioMutex> lock(s.mutex, std::try_to_lock);
+                    if (!lock.owns_lock()) {
+                        return;
+                    }
+                    for (const Voice& voice : s.voices) {
+                        if (alive(voice) && voice.ambient && voice.actor) {
+                            playingAmbients.push_back(voice.actor);
+                        }
+                    }
+                }
+                auto isAmbientPlaying = [&](UObject* actor) {
+                    for (UObject* a : playingAmbients) {
+                        if (a == actor) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                for (UObject* actor : vitaAmbientActors) {
+                    if (!actor || actor->destroyed || !actor->data) {
+                        continue;
+                    }
+                    USound* sound = cast<USound>(actor::AmbientSound(actor));
+                    if (!sound) {
+                        continue;
+                    }
+                    float radius = ambientRadius(actor::SoundRadius(actor));
+                    if (squaredDistance(actor::Location(actor), s.viewer) > static_cast<Ext>(radius) * static_cast<Ext>(radius) || isAmbientPlaying(actor)) {
+                        continue;
+                    }
+                    objects::ensureLoaded(sound);
+                    std::shared_ptr<const DecodedSound> pcm = decode(sound);
+                    if (!pcm) {
+                        continue;
+                    }
+                    float volume = static_cast<float>(static_cast<Ext>(actor::SoundVolume(actor)) * static_cast<Ext>(s.ambientFactor) * static_cast<Ext>(1.0 / 255.0));
+                    float pitch = static_cast<float>(actor::SoundPitch(actor)) / 64.0f;
+                    Voice voice = makeVoice(s, pcm, sound, actor, SlotAmbient, actor::Location(actor), volume, radius, pitch, true);
+                    voice.loop = true;
+                    voice.ambient = true;
+                    addVoice(s, std::move(voice), false);
+                    playingAmbients.push_back(actor);
+                }
+#else
                 for (UObject* actor : world->actors) {
                     if (!actor || actor->destroyed || !actor->data) {
                         continue;
@@ -666,9 +741,17 @@ namespace dx::audio {
                     voice.ambient = true;
                     addVoice(s, std::move(voice), false);
                 }
+#endif
             }
             float time = world->levelInfo && world->levelInfo->data ? levelinfo::TimeSeconds(world->levelInfo) : world->timeSeconds;
+#ifdef __vita__
+            std::unique_lock<AudioMutex> lock(s.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                return;
+            }
+#else
             std::lock_guard<AudioMutex> lock(s.mutex);
+#endif
             for (Voice& voice : s.voices) {
                 if (!alive(voice) || !voice.ambient) {
                     continue;
@@ -1200,8 +1283,22 @@ namespace dx::audio {
         s.modules.clear();
     }
 
+#ifdef __vita__
+        namespace {
+            std::atomic<uint32_t> vitaAudioClearGen { 0 };
+            void clearVitaVoiceDecoderQueue();
+        }
+#endif
+
     void clearCaches()
     {
+#ifdef __vita__
+        vitaAudioClearGen.fetch_add(1, std::memory_order_acq_rel);
+        clearVitaVoiceDecoderQueue();
+        vitaAmbientActors.clear();
+        vitaAmbientActorCount = 0;
+        vitaAmbientRebuildTick = 0;
+#endif
         State& s = state();
         std::lock_guard<AudioMutex> lock(s.mutex);
         s.voices.clear();
@@ -1267,14 +1364,23 @@ namespace dx::audio {
             }
         }
         ReverbSettings settings = s.useReverb ? zoneReverb(zone) : ReverbSettings {};
+#ifdef __vita__
+        static uint32_t vitaObstructionFrame = 0;
+        vitaObstructionFrame++;
+        size_t voiceIdx = 0;
+        std::unique_lock<AudioMutex> lock(s.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return;
+        }
+#else
         std::lock_guard<AudioMutex> lock(s.mutex);
+#endif
         for (Voice& voice : s.voices) {
             if (!alive(voice)) {
                 continue;
             }
 #ifdef __vita__
-            bool live = world && voice.actor && !voice.actor->destroyed && voice.actor->data
-                && std::find(world->actors.begin(), world->actors.end(), voice.actor) != world->actors.end();
+            bool live = world && voice.actor && !voice.actor->destroyed && voice.actor->data;
 #else
             bool live = voice.actor && present.count(voice.actor) && !voice.actor->destroyed && voice.actor->data;
 #endif
@@ -1282,7 +1388,18 @@ namespace dx::audio {
                 voice.location = actor::Location(voice.actor);
             }
             voice.elapsed += delta;
+#ifdef __vita__
+            bool obstructed = false;
+            if (live && voice.slot != SlotTalk) {
+                if (((vitaObstructionFrame + voiceIdx) & 3u) == 0u) {
+                    voice.lastObstructed = !world->fastLineCheck(s.ear, voice.location);
+                }
+                obstructed = voice.lastObstructed;
+            }
+            voiceIdx++;
+#else
             bool obstructed = live && voice.slot != SlotTalk && !world->fastLineCheck(s.ear, voice.location);
+#endif
             voice.obstruction = obstructed ? std::min(voice.obstruction + delta, 0.5f) : std::max(voice.obstruction - delta, 0.0f);
             voice.doppler = live && voice.ambient ? dopplerShift(actor::Velocity(voice.actor), voice.location, s.viewer, s.dopplerSpeed) : 1.0f;
             refreshGains(s, voice);
@@ -1313,6 +1430,7 @@ namespace dx::audio {
     namespace {
         struct VoiceDecodeJob {
             int32_t voiceId = 0;
+            uint32_t gen = 0;
             USound* sound = nullptr;
             std::vector<uint8_t> bytes;
             std::string filePath;
@@ -1384,12 +1502,18 @@ namespace dx::audio {
                             job = std::move(self->queue.front());
                             self->queue.erase(self->queue.begin());
                         }
+                        if (job.gen != vitaAudioClearGen.load(std::memory_order_acquire)) {
+                            continue;
+                        }
                         if (job.bytes.empty() && !job.filePath.empty() && job.fileSize > 0) {
                             readLazy(job.filePath, job.fileOffset, job.fileSize, job.bytes);
                         }
                         std::shared_ptr<const DecodedSound> pcm = job.bytes.empty() ? nullptr : decodeBytes(job.bytes);
                         State& s = state();
                         std::lock_guard<AudioMutex> lock(s.mutex);
+                        if (job.gen != vitaAudioClearGen.load(std::memory_order_acquire)) {
+                            continue;
+                        }
                         if (s.sounds.size() >= 192) {
                             for (auto it = s.sounds.begin(); it != s.sounds.end(); ++it) {
                                 if (!it->second || it->second.use_count() == 1) {
@@ -1423,6 +1547,11 @@ namespace dx::audio {
             }
         };
         AsyncVoiceDecoder asyncVoiceDecoder;
+        void clearVitaVoiceDecoderQueue()
+        {
+            std::lock_guard<AudioMutex> lock(asyncVoiceDecoder.queueMutex);
+            asyncVoiceDecoder.queue.clear();
+        }
     }
 #endif
 
@@ -1451,6 +1580,7 @@ namespace dx::audio {
                         asyncVoiceDecoder.ensureStarted();
                         VoiceDecodeJob job;
                         job.voiceId = id;
+                        job.gen = vitaAudioClearGen.load(std::memory_order_acquire);
                         job.sound = sound;
                         if (hasLazy) {
                             job.filePath = sound->lazyPackage->path();
@@ -1513,8 +1643,174 @@ namespace dx::audio {
         return voiceAlive(s, id);
     }
 
+#ifdef __vita__
+    namespace {
+        uint16_t readU16LE(const uint8_t* p)
+        {
+            return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+        }
+
+        uint32_t readU32LE(const uint8_t* p)
+        {
+            return static_cast<uint32_t>(p[0])
+                | (static_cast<uint32_t>(p[1]) << 8)
+                | (static_cast<uint32_t>(p[2]) << 16)
+                | (static_cast<uint32_t>(p[3]) << 24);
+        }
+
+        uint32_t readU32BE(const uint8_t* p)
+        {
+            return (static_cast<uint32_t>(p[0]) << 24)
+                | (static_cast<uint32_t>(p[1]) << 16)
+                | (static_cast<uint32_t>(p[2]) << 8)
+                | static_cast<uint32_t>(p[3]);
+        }
+
+        float probeSoundDurationHeader(const uint8_t* hdr, size_t hdrLen, size_t totalSize)
+        {
+            if (!hdr || hdrLen < 12) {
+                return -1.0f;
+            }
+            // Standard RIFF/WAVE header (PCM, IEEE float, ADPCM, or MP3-in-WAV)
+            if (std::memcmp(hdr, "RIFF", 4) == 0 && std::memcmp(hdr + 8, "WAVE", 4) == 0) {
+                uint16_t formatTag = 0;
+                uint32_t sampleRate = 0;
+                uint32_t avgBytesPerSec = 0;
+                uint16_t blockAlign = 0;
+                uint32_t factSamples = 0;
+                uint32_t dataSize = 0;
+                bool hasData = false;
+                size_t pos = 12;
+                while (pos + 8 <= hdrLen) {
+                    const uint8_t* id = hdr + pos;
+                    uint32_t chunkSize = readU32LE(hdr + pos + 4);
+                    size_t body = pos + 8;
+                    if (std::memcmp(id, "fmt ", 4) == 0 && body + 16 <= hdrLen) {
+                        formatTag = readU16LE(hdr + body);
+                        sampleRate = readU32LE(hdr + body + 4);
+                        avgBytesPerSec = readU32LE(hdr + body + 8);
+                        blockAlign = readU16LE(hdr + body + 12);
+                    } else if (std::memcmp(id, "fact", 4) == 0 && body + 4 <= hdrLen) {
+                        factSamples = readU32LE(hdr + body);
+                    } else if (std::memcmp(id, "data", 4) == 0) {
+                        dataSize = chunkSize;
+                        hasData = true;
+                        break;
+                    }
+                    size_t step = static_cast<size_t>(chunkSize) + (chunkSize & 1u);
+                    if (body + step <= pos || body + step > hdrLen) {
+                        break;
+                    }
+                    pos = body + step;
+                }
+                if (factSamples > 0 && sampleRate > 0) {
+                    return static_cast<float>(factSamples) / static_cast<float>(sampleRate);
+                }
+                if (hasData && (formatTag == 1 || formatTag == 3) && sampleRate > 0 && blockAlign > 0) {
+                    return static_cast<float>(dataSize) / static_cast<float>(sampleRate * static_cast<uint32_t>(blockAlign));
+                }
+                if (hasData && avgBytesPerSec > 0) {
+                    return static_cast<float>(dataSize) / static_cast<float>(avgBytesPerSec);
+                }
+                return -1.0f;
+            }
+
+            // Raw MPEG Layer III (MP3) stream (Deus Ex conversation audio)
+            size_t start = 0;
+            if (hdrLen >= 10 && std::memcmp(hdr, "ID3", 3) == 0) {
+                size_t id3Size = (static_cast<size_t>(hdr[6] & 0x7Fu) << 21)
+                    | (static_cast<size_t>(hdr[7] & 0x7Fu) << 14)
+                    | (static_cast<size_t>(hdr[8] & 0x7Fu) << 7)
+                    | static_cast<size_t>(hdr[9] & 0x7Fu);
+                start = 10 + id3Size;
+                if (start + 4 > hdrLen) {
+                    return -1.0f;
+                }
+            }
+            static const uint16_t kBrMpeg1L3[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+            static const uint16_t kBrMpeg2L3[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+            static const uint32_t kSrTable[4][3] = {
+                { 11025, 12000, 8000 },  // MPEG 2.5
+                { 0, 0, 0 },             // reserved
+                { 22050, 24000, 16000 }, // MPEG 2
+                { 44100, 48000, 32000 }, // MPEG 1
+            };
+            for (size_t i = start; i + 4 <= hdrLen; i++) {
+                if (hdr[i] == 0xFF && (hdr[i + 1] & 0xE0) == 0xE0) {
+                    uint8_t verBits = (hdr[i + 1] >> 3) & 3u;
+                    uint8_t layerBits = (hdr[i + 1] >> 1) & 3u;
+                    uint8_t brIdx = (hdr[i + 2] >> 4) & 0xFu;
+                    uint8_t srIdx = (hdr[i + 2] >> 2) & 3u;
+                    if (verBits == 1 || layerBits != 1 || brIdx == 0 || brIdx == 15 || srIdx == 3) {
+                        continue;
+                    }
+                    uint16_t bitrateKbps = (verBits == 3) ? kBrMpeg1L3[brIdx] : kBrMpeg2L3[brIdx];
+                    uint32_t sampleRate = kSrTable[verBits][srIdx];
+                    if (bitrateKbps == 0 || sampleRate == 0) {
+                        continue;
+                    }
+                    bool mono = ((hdr[i + 3] >> 6) & 3u) == 3u;
+                    size_t sideInfo = (verBits == 3) ? (mono ? 17u : 32u) : (mono ? 9u : 17u);
+                    size_t xingPos = i + 4 + sideInfo;
+                    if (xingPos + 12 <= hdrLen
+                        && (std::memcmp(hdr + xingPos, "Xing", 4) == 0 || std::memcmp(hdr + xingPos, "Info", 4) == 0)) {
+                        uint32_t flags = readU32BE(hdr + xingPos + 4);
+                        if (flags & 1u) {
+                            uint32_t frames = readU32BE(hdr + xingPos + 8);
+                            if (frames > 0) {
+                                uint32_t spf = (verBits == 3) ? 1152u : 576u;
+                                return static_cast<float>(frames) * static_cast<float>(spf) / static_cast<float>(sampleRate);
+                            }
+                        }
+                    }
+                    size_t audioBytes = (totalSize > i) ? (totalSize - i) : 0;
+                    return static_cast<float>(audioBytes) * 8.0f / static_cast<float>(static_cast<uint32_t>(bitrateKbps) * 1000u);
+                }
+            }
+            return -1.0f;
+        }
+    }
+#endif
+
     float duration(USound* sound)
     {
+        if (!sound) {
+            return 0.0f;
+        }
+        if (sound->duration >= 0.0f) {
+            return sound->duration;
+        }
+        {
+            State& s = state();
+            std::lock_guard<AudioMutex> lock(s.mutex);
+            auto it = s.sounds.find(sound);
+            if (it != s.sounds.end()) {
+                float d = it->second ? it->second->duration() : 0.0f;
+                sound->duration = d;
+                return d;
+            }
+        }
+#ifdef __vita__
+        uint8_t hdr[512] = {};
+        size_t hdrLen = 0;
+        size_t totalSize = 0;
+        if (!sound->bytes.empty()) {
+            totalSize = sound->bytes.size();
+            hdrLen = std::min(sizeof(hdr), totalSize);
+            std::memcpy(hdr, sound->bytes.data(), hdrLen);
+        } else if (sound->lazyPackage && sound->lazySize > 0) {
+            totalSize = sound->lazySize;
+            hdrLen = std::min(sizeof(hdr), totalSize);
+            sound->lazyPackage->readRange(sound->lazyOffset, hdr, hdrLen);
+        }
+        if (hdrLen >= 12) {
+            float probed = probeSoundDurationHeader(hdr, hdrLen, totalSize);
+            if (probed >= 0.0f) {
+                sound->duration = probed;
+                return probed;
+            }
+        }
+#endif
         std::shared_ptr<const DecodedSound> pcm = decode(sound);
         return pcm ? pcm->duration() : 0.0f;
     }

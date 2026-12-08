@@ -2206,8 +2206,9 @@ namespace dx {
             vm::finish(stack);
             UObject* best = nullptr;
             if (World::current) {
-                std::vector<UObject*> actors = world().actors;
-                for (UObject* a : actors) {
+                const auto& actors = world().actors;
+                for (size_t i = 0; i < actors.size(); i++) {
+                    UObject* a = actors[i];
                     if (!a || a->destroyed || !actor::bProjTarget(a) || isPawnClass(a)) {
                         continue;
                     }
