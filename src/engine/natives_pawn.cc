@@ -1721,7 +1721,7 @@ namespace dx {
             return 0;
         }
 
-        bool directionReachable(UObject* self, const Vector& focus, int32_t yaw, int32_t pitch, float minDist, float maxDist, Vector* bestDest)
+        bool directionReachable(UObject* self, const Vector& focus, int32_t yaw, int32_t pitch, float minDist, float maxDist, Vector* bestDest, float scaleMultiplier = 1.0f)
         {
             float minimumSquared = minDist * minDist;
             float maximumSquared = maxDist * maxDist;
@@ -1752,6 +1752,27 @@ namespace dx {
                 return false;
             }
             Vector direction = rotationVector(rotation);
+            // Fast pre-reject for walking probes from self: if a zero-width ray at step-height hits
+            // solid level geometry closer than minDist, no walkMove chain in this direction can reach minDist.
+            if (mode == 1 && previous < 0 && minDist > step * 1.5f) {
+                Vector probeStart = original + Vector { 0.0f, 0.0f, pawn::MaxStepHeight(self) * 0.5f };
+                Vector probeEnd = probeStart + direction * (minDist - step * 0.5f);
+                if (!world().fastLineCheck(probeStart, probeEnd)) {
+                    if (bestDest) {
+                        *bestDest = best;
+                    }
+                    return false;
+                }
+            }
+            Vector stepPositions[104];
+            float stepDistSq[104];
+            int stepCount = 0;
+            bool recordSteps = (scaleMultiplier < 1.0f && previous < 0);
+            if (recordSteps) {
+                stepPositions[stepCount] = original;
+                stepDistSq[stepCount] = 0.0f;
+                stepCount++;
+            }
             CheckResult hit;
             while (moving == 1) {
                 if (mode == 1) {
@@ -1784,7 +1805,13 @@ namespace dx {
                 if (moving != 1) {
                     continue;
                 }
-                int band = distanceBand(minimumSquared, maximumSquared, (actor::Location(self) - focus).sizeSquared());
+                float distSq = (actor::Location(self) - focus).sizeSquared();
+                if (recordSteps && stepCount < 104) {
+                    stepPositions[stepCount] = actor::Location(self);
+                    stepDistSq[stepCount] = distSq;
+                    stepCount++;
+                }
+                int band = distanceBand(minimumSquared, maximumSquared, distSq);
                 if (band == 0) {
                     result = true;
                     best = actor::Location(self);
@@ -1799,6 +1826,22 @@ namespace dx {
                     moving = 0;
                 }
                 previous = band;
+            }
+            if (result && recordSteps && stepCount > 1) {
+                float targetDist = std::sqrt((best - original).sizeSquared()) * scaleMultiplier;
+                float targetSq = targetDist * targetDist;
+                int bestIdx = 0;
+                for (int i = 1; i < stepCount; i++) {
+                    if (stepDistSq[i] <= targetSq) {
+                        bestIdx = i;
+                    } else {
+                        if (bestIdx == 0 || (stepDistSq[i] - targetSq) < (targetSq - stepDistSq[bestIdx])) {
+                            bestIdx = i;
+                        }
+                        break;
+                    }
+                }
+                best = stepPositions[bestIdx];
             }
             moveBack(self, original);
             actor::Velocity(self) = velocity;
@@ -1851,11 +1894,7 @@ namespace dx {
                 call.i(centralYaw).f(yawDistribution).i(centralPitch).f(pitchDistribution).run();
                 Rotator rotation = call.returnValue() ? *reinterpret_cast<Rotator*>(call.returnValue()) : Rotator {};
                 int32_t pitch = usePitch ? rotation.pitch : 0;
-                found = directionReachable(self, actor::Location(self), rotation.yaw, pitch, minDist / multiplier, maxDist / multiplier, &best);
-                if (found && static_cast<double>(multiplier) < 1.0) {
-                    float distance = static_cast<float>(std::sqrt(squared(best, actor::Location(self))) * static_cast<double>(multiplier));
-                    found = directionReachable(self, actor::Location(self), rotation.yaw, pitch, distance, distance, &best);
-                }
+                found = directionReachable(self, actor::Location(self), rotation.yaw, pitch, minDist / multiplier, maxDist / multiplier, &best, multiplier);
                 if (found) {
                     break;
                 }

@@ -207,16 +207,24 @@ namespace dx::extension {
                 y = std::trunc((height() - total) * 0.5f);
             }
             gc->pushClip(gc->offsetX + hMargin, gc->offsetY + vMargin, width() - hMargin * 2.0f, height() - vMargin * 2.0f);
-            uint8_t halign = textwindow::HAlign(this);
-            for (const TextRow& row : rows) {
-                float x = hMargin;
-                if (halign == HALIGN_Right) {
-                    x = width() - row.width - hMargin;
-                } else if (halign == HALIGN_Center) {
-                    x = std::trunc((width() - row.width) * 0.5f);
+            if (gc->clipRight > gc->clipLeft && gc->clipBottom > gc->clipTop) {
+                uint8_t halign = textwindow::HAlign(this);
+                for (const TextRow& row : rows) {
+                    float absY = gc->offsetY + y;
+                    if (absY >= gc->clipBottom) {
+                        break;
+                    }
+                    if (absY + lineHeight > gc->clipTop) {
+                        float x = hMargin;
+                        if (halign == HALIGN_Right) {
+                            x = width() - row.width - hMargin;
+                        } else if (halign == HALIGN_Center) {
+                            x = std::trunc((width() - row.width) * 0.5f);
+                        }
+                        gc->drawTextRow(x, y, text(), row);
+                    }
+                    y += lineHeight + space;
                 }
-                gc->drawTextRow(x, y, text(), row);
-                y += lineHeight + space;
             }
             gc->popClip();
         }
@@ -1022,34 +1030,40 @@ namespace dx::extension {
     void UTextLogWindow::drawWindow(UGC* gc)
     {
         drawBackground(gc);
-        float hMargin = textwindow::hMargin(this);
-        float vMargin = textwindow::vMargin(this);
-        float w = std::max(width() - hMargin * 2.0f, 0.0f);
-        float h = std::max(height() - vMargin * 2.0f, 0.0f);
-        std::vector<float> heights;
-        float total = 0;
-        for (const Entry& entry : entries) {
-            float lw = 0;
-            float lh = 0;
-            measureText(textContextOf(this), w, entry.text, lw, lh);
-            heights.push_back(lh);
-            total += lh;
-        }
-        textlogwindow::bTooTall(this) = total > h ? 1 : 0;
-        float y = vMargin + std::min(h - total, 0.0f);
-        size_t index = 0;
-        for (const Entry& entry : entries) {
-            if (y + heights[index] > vMargin) {
-                gc::HAlign(gc) = textwindow::HAlign(this);
-                gc::VAlign(gc) = VALIGN_Top;
-                gc::bWordWrap(gc) = 1;
-                gc::TextColor(gc) = entry.color;
-                gc->drawText(hMargin, y, w, heights[index], entry.text);
+        if (!entries.empty()) {
+            float hMargin = textwindow::hMargin(this);
+            float vMargin = textwindow::vMargin(this);
+            float w = std::max(width() - hMargin * 2.0f, 0.0f);
+            float h = std::max(height() - vMargin * 2.0f, 0.0f);
+            std::vector<float> heights;
+            heights.reserve(entries.size());
+            float total = 0;
+            TextContext ctx = textContextOf(this);
+            for (const Entry& entry : entries) {
+                float lw = 0;
+                float lh = 0;
+                measureText(ctx, w, entry.text, lw, lh);
+                heights.push_back(lh);
+                total += lh;
             }
-            y += heights[index];
-            index++;
+            textlogwindow::bTooTall(this) = total > h ? 1 : 0;
+            float y = vMargin + std::min(h - total, 0.0f);
+            size_t index = 0;
+            for (const Entry& entry : entries) {
+                if (y + heights[index] > vMargin) {
+                    gc::HAlign(gc) = textwindow::HAlign(this);
+                    gc::VAlign(gc) = VALIGN_Top;
+                    gc::bWordWrap(gc) = 1;
+                    gc::TextColor(gc) = entry.color;
+                    gc->drawText(hMargin, y, w, heights[index], entry.text);
+                }
+                y += heights[index];
+                index++;
+            }
+            gc->resetState(this, gc->offsetX, gc->offsetY);
+        } else {
+            textlogwindow::bTooTall(this) = 0;
         }
-        gc->resetState(this, gc->offsetX, gc->offsetY);
         scriptDrawWindow(gc);
     }
 

@@ -4,14 +4,42 @@
 #include "render/gxm_device.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace dx {
+    namespace {
+        int vitaCanvasFlushes = 0;
+        double vitaCanvasFlushMs = 0.0;
+    }
+
+    void vitaResetCanvasProf()
+    {
+        vitaCanvasFlushes = 0;
+        vitaCanvasFlushMs = 0.0;
+    }
+
+    void vitaReadCanvasProf(int& flushes, double& flushMs)
+    {
+        flushes = vitaCanvasFlushes;
+        flushMs = vitaCanvasFlushMs;
+    }
+
     GxmCanvas::GxmCanvas(GxmRenderDevice& deviceRef, GxmTextureCache& textureRef)
         : device(deviceRef)
         , textures(textureRef)
     {
-        vertices.reserve(2048);
+        for (size_t i = 0; i < MaxBuckets; i++) {
+            buckets[i].verts.reserve(128);
+        }
+    }
+
+    void GxmCanvas::resetTextureCache()
+    {
+        for (size_t i = 0; i < TexCacheSize; i++) {
+            texCache[i] = {};
+        }
     }
 
     void GxmCanvas::begin(int w, int h)
@@ -19,9 +47,12 @@ namespace dx {
         viewWidth = std::max(w, 1);
         viewHeight = std::max(h, 1);
         cachedOrtho = orthoMatrix(static_cast<float>(viewWidth), static_cast<float>(viewHeight));
-        vertices.clear();
+        for (size_t i = 0; i < activeBuckets; i++) {
+            buckets[i].verts.clear();
+        }
+        activeBuckets = 0;
         clipping = false;
-        lastTex = nullptr;
+        resetTextureCache();
     }
 
     float GxmCanvas::width() const
@@ -36,9 +67,10 @@ namespace dx {
 
     void GxmCanvas::flush()
     {
-        if (vertices.empty()) {
+        if (activeBuckets == 0) {
             return;
         }
+        auto tf0 = std::chrono::steady_clock::now();
         device.useShader();
         device.setViewProj(cachedOrtho);
         device.setPan(0, 0);
@@ -52,38 +84,49 @@ namespace dx {
         } else {
             device.disableScissor();
         }
-        int32_t flags = SHADER_Textured;
-        BlendMode mode = BlendMode::Alpha;
-        switch (currentStyle) {
-        case BlendStyle::Masked:
-            flags |= SHADER_AlphaTest;
-            mode = BlendMode::Masked;
-            break;
-        case BlendStyle::Translucent:
-            mode = BlendMode::Translucent;
-            break;
-        case BlendStyle::Modulated:
-            mode = BlendMode::Modulated;
-            if (currentMasked) {
-                flags |= SHADER_AlphaTest;
+        uint32_t whiteId = textures.white();
+        for (size_t i = 0; i < activeBuckets; i++) {
+            BatchBucket& b = buckets[i];
+            if (b.verts.empty()) {
+                continue;
             }
-            break;
-        case BlendStyle::None:
-        case BlendStyle::Normal:
-            mode = currentMasked ? BlendMode::Masked : (currentTexture == textures.white() ? BlendMode::Alpha : BlendMode::Opaque);
-            if (currentMasked) {
+            int32_t flags = SHADER_Textured;
+            BlendMode mode = BlendMode::Alpha;
+            switch (b.style) {
+            case BlendStyle::Masked:
                 flags |= SHADER_AlphaTest;
+                mode = BlendMode::Masked;
+                break;
+            case BlendStyle::Translucent:
+                mode = BlendMode::Translucent;
+                break;
+            case BlendStyle::Modulated:
+                mode = BlendMode::Modulated;
+                if (b.masked) {
+                    flags |= SHADER_AlphaTest;
+                }
+                break;
+            case BlendStyle::None:
+            case BlendStyle::Normal:
+                mode = b.masked ? BlendMode::Masked : (b.texture == whiteId ? BlendMode::Alpha : BlendMode::Opaque);
+                if (b.masked) {
+                    flags |= SHADER_AlphaTest;
+                }
+                break;
             }
-            break;
+            device.setFlags(flags);
+            device.setBlend(mode);
+            device.bindTexture(b.texture);
+            device.draw(b.verts, b.primitive);
+            b.verts.clear();
+            vitaCanvasFlushes++;
         }
-        device.setFlags(flags);
-        device.setBlend(mode);
-        device.bindTexture(currentTexture);
-        device.draw(vertices, currentPrimitive);
-        vertices.clear();
+        activeBuckets = 0;
         if (clipping) {
             device.disableScissor();
         }
+        auto tf1 = std::chrono::steady_clock::now();
+        vitaCanvasFlushMs += std::chrono::duration<double, std::milli>(tf1 - tf0).count();
     }
 
     void GxmCanvas::setClip(float x, float y, float w, float h)
@@ -113,15 +156,37 @@ namespace dx {
         clipping = false;
     }
 
-    void GxmCanvas::prepare(uint32_t texture, BlendStyle style, bool masked, Primitive primitive)
+    GxmCanvas::BatchBucket& GxmCanvas::acquireBucket(uint32_t texture, BlendStyle style, bool masked, Primitive primitive, float x0, float y0, float x1, float y1)
     {
-        if (!vertices.empty() && (texture != currentTexture || style != currentStyle || masked != currentMasked || primitive != currentPrimitive)) {
+        // Scan newest-to-oldest: merge into an existing bucket with the same draw state
+        // as long as no newer bucket overlaps this quad's AABB (preserves exact painter's order).
+        for (size_t i = activeBuckets; i > 0; i--) {
+            BatchBucket& b = buckets[i - 1];
+            if (b.texture == texture && b.style == style && b.masked == masked && b.primitive == primitive) {
+                if (x0 < b.minX) b.minX = x0;
+                if (y0 < b.minY) b.minY = y0;
+                if (x1 > b.maxX) b.maxX = x1;
+                if (y1 > b.maxY) b.maxY = y1;
+                return b;
+            }
+            if (x0 < b.maxX && x1 > b.minX && y0 < b.maxY && y1 > b.minY) {
+                break;
+            }
+        }
+        if (activeBuckets == MaxBuckets) {
             flush();
         }
-        currentTexture = texture;
-        currentStyle = style;
-        currentMasked = masked;
-        currentPrimitive = primitive;
+        BatchBucket& b = buckets[activeBuckets++];
+        b.texture = texture;
+        b.style = style;
+        b.masked = masked;
+        b.primitive = primitive;
+        b.minX = x0;
+        b.minY = y0;
+        b.maxX = x1;
+        b.maxY = y1;
+        b.verts.clear();
+        return b;
     }
 
     void GxmCanvas::drawTile(UTexture* texture, float x, float y, float w, float h, float u, float v, float ul, float vl, LinearColor color, BlendStyle style, bool)
@@ -135,11 +200,13 @@ namespace dx {
         bool masked = false;
         if (texture) {
             bool reqMasked = (style == BlendStyle::Masked);
-            if (texture == lastTex && reqMasked == lastTexReqMasked) {
-                id = lastTexId;
-                texWidth = lastTexW;
-                texHeight = lastTexH;
-                masked = lastTexMasked;
+            size_t slot = ((reinterpret_cast<uintptr_t>(texture) >> 4) ^ (reqMasked ? 17u : 0u)) & (TexCacheSize - 1);
+            TexCacheEntry& entry = texCache[slot];
+            if (entry.tex == texture && entry.reqMasked == reqMasked) {
+                id = entry.id;
+                texWidth = entry.w;
+                texHeight = entry.h;
+                masked = entry.masked;
             } else {
                 UTexture* frame = textures.animated(texture);
                 const GLTextureInfo* info = reqMasked ? textures.getMasked(frame) : textures.get(frame);
@@ -150,15 +217,19 @@ namespace dx {
                 texWidth = static_cast<float>(info->width);
                 texHeight = static_cast<float>(info->height);
                 masked = info->masked;
-                lastTex = texture;
-                lastTexReqMasked = reqMasked;
-                lastTexId = id;
-                lastTexW = texWidth;
-                lastTexH = texHeight;
-                lastTexMasked = masked;
+                entry.tex = texture;
+                entry.reqMasked = reqMasked;
+                entry.id = id;
+                entry.w = texWidth;
+                entry.h = texHeight;
+                entry.masked = masked;
             }
         }
-        prepare(id, style, masked, Primitive::Triangles);
+        float x0 = std::min(x, x + w);
+        float y0 = std::min(y, y + h);
+        float x1 = std::max(x, x + w);
+        float y1 = std::max(y, y + h);
+        BatchBucket& bucket = acquireBucket(id, style, masked, Primitive::Triangles, x0, y0, x1, y1);
         if (style == BlendStyle::Modulated) {
             color = { 1, 1, 1, 1 };
         }
@@ -168,9 +239,9 @@ namespace dx {
         float v0 = v * invH;
         float u1 = (u + ul) * invW;
         float v1 = (v + vl) * invH;
-        size_t base = vertices.size();
-        vertices.resize(base + 6);
-        GLVertex* dst = vertices.data() + base;
+        size_t base = bucket.verts.size();
+        bucket.verts.resize(base + 6);
+        GLVertex* dst = bucket.verts.data() + base;
         auto fill = [&](GLVertex& vert, float vx, float vy, float vu, float vv) {
             vert.x = vx;
             vert.y = vy;
@@ -196,7 +267,11 @@ namespace dx {
 
     void GxmCanvas::drawLine(float x1, float y1, float x2, float y2, LinearColor color)
     {
-        prepare(textures.white(), BlendStyle::Normal, false, Primitive::Lines);
+        float minX = std::min(x1, x2);
+        float minY = std::min(y1, y2);
+        float maxX = std::max(x1, x2) + 1.0f;
+        float maxY = std::max(y1, y2) + 1.0f;
+        BatchBucket& bucket = acquireBucket(textures.white(), BlendStyle::Normal, false, Primitive::Lines, minX, minY, maxX, maxY);
         GLVertex a;
         a.x = x1 + 0.5f;
         a.y = y1 + 0.5f;
@@ -207,8 +282,8 @@ namespace dx {
         GLVertex b = a;
         b.x = x2 + 0.5f;
         b.y = y2 + 0.5f;
-        vertices.push_back(a);
-        vertices.push_back(b);
+        bucket.verts.push_back(a);
+        bucket.verts.push_back(b);
     }
 }
 

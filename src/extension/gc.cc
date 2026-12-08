@@ -624,14 +624,121 @@ namespace dx::extension {
 
     void UGC::drawText(float destX, float destY, float destWidth, float destHeight, const std::string& text)
     {
-        if (!gc::bDrawEnabled(this)) {
+        if (text.empty() || !gc::bDrawEnabled(this)) {
+            return;
+        }
+        Canvas2D* canvas = state().canvas;
+        if (!canvas) {
             return;
         }
         TextContext context = textContext();
         float wrap = gc::bWordWrap(this) ? std::trunc(destWidth) : 0.0f;
         pushClip(offsetX + destX, offsetY + destY, destWidth, destHeight);
+        if (clipRight <= clipLeft || clipBottom <= clipTop) {
+            popClip();
+            return;
+        }
         float y = offsetY + destY;
         uint8_t valign = gc::VAlign(this);
+        uint8_t halign = gc::HAlign(this);
+        BlendStyle style = textStyle();
+        float scale = virtualScale();
+        float pixelClipLeft = std::floor(clipLeft);
+        float pixelClipTop = std::floor(clipTop);
+        LinearColor baseLinear = toLinear(context.textColor);
+        bool useFastGlyph = (drawScale == 1.0f);
+
+        // Single-line fast path (covers ~95% of HUD/menu strings: numbers, labels, buttons):
+        // avoids measureText + forEachLine + parseLine + 3x redundant glyphOf() lookups.
+        if (useFastGlyph && text.size() <= 64 && context.normalFont
+            && text.find('\n') == std::string::npos
+            && (!context.parse || text.find('|') == std::string::npos)) {
+            UFont* ufont = fontOf(context.normalFont);
+            if (ufont) {
+                Glyph glyphs[64];
+                size_t count = text.size();
+                float lineWidth = 0.0f;
+                float lineHeight = 0.0f;
+                for (size_t i = 0; i < count; i++) {
+                    Glyph& g = glyphs[i];
+                    g = {};
+                    const FontCharacter* fc = ufont->glyph(static_cast<uint8_t>(text[i]), &g.texture);
+                    if (fc) {
+                        g.u = static_cast<float>(fc->u);
+                        g.v = static_cast<float>(fc->v);
+                        g.width = static_cast<float>(fc->width);
+                        g.height = static_cast<float>(fc->height);
+                        lineWidth += g.width;
+                        if (g.height > lineHeight) {
+                            lineHeight = g.height;
+                        }
+                    }
+                }
+                if (wrap <= 0.0f || lineWidth <= wrap || count <= 1) {
+                    if (lineHeight < 1.0f) {
+                        const FontCharacter* sp = ufont->glyph(static_cast<uint8_t>(' '), nullptr);
+                        if (sp) {
+                            lineHeight = static_cast<float>(sp->height);
+                        }
+                    }
+                    float totalHeight = lineHeight + context.vSpacing;
+                    if (valign == VALIGN_Center) {
+                        y += static_cast<float>(static_cast<int32_t>(std::trunc(destHeight - totalHeight)) / 2);
+                    } else if (valign == VALIGN_Bottom) {
+                        y = y + destHeight - totalHeight;
+                    }
+                    if (y < clipBottom && y + lineHeight > clipTop) {
+                        float x = offsetX + destX;
+                        if (halign == HALIGN_Center) {
+                            x += static_cast<float>(static_cast<int32_t>(std::trunc(destWidth - lineWidth)) / 2);
+                        } else if (halign == HALIGN_Right) {
+                            x += destWidth - lineWidth;
+                        }
+                        for (size_t i = 0; i < count; i++) {
+                            const Glyph& g = glyphs[i];
+                            if (g.texture && g.width > 0 && g.height > 0) {
+                                if (!g.texture->loaded) {
+                                    objects::ensureLoaded(g.texture);
+                                }
+                                float gx = std::trunc(x + 0.1f);
+                                float gy = std::trunc(y + 0.1f);
+                                float left = gx;
+                                float top = gy;
+                                float right = gx + g.width;
+                                float bottom = gy + g.height;
+                                float su = g.u;
+                                float sv = g.v;
+                                if (left < pixelClipLeft) {
+                                    su += (pixelClipLeft - left);
+                                    left = pixelClipLeft;
+                                }
+                                if (top < pixelClipTop) {
+                                    sv += (pixelClipTop - top);
+                                    top = pixelClipTop;
+                                }
+                                if (right > clipRight) {
+                                    right = clipRight;
+                                }
+                                if (bottom > clipBottom) {
+                                    bottom = clipBottom;
+                                }
+                                left = std::floor(left);
+                                top = std::floor(top);
+                                right = std::floor(right);
+                                bottom = std::floor(bottom);
+                                if (right > left && bottom > top) {
+                                    canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, baseLinear, style, false);
+                                }
+                            }
+                            x += g.width;
+                        }
+                    }
+                    popClip();
+                    return;
+                }
+            }
+        }
+
         if (valign == VALIGN_Center || valign == VALIGN_Bottom) {
             float extentWidth = 0;
             float extentHeight = 0;
@@ -642,9 +749,15 @@ namespace dx::extension {
                 y = y + destHeight - extentHeight;
             }
         }
-        uint8_t halign = gc::HAlign(this);
-        BlendStyle style = textStyle();
+        bool stopLines = false;
         forEachLine(context, text, wrap, [&](const ParsedLine& line, TextState state) {
+            if (stopLines) {
+                return;
+            }
+            if (y >= clipBottom) {
+                stopLines = true;
+                return;
+            }
             float x = offsetX + destX;
             if (halign == HALIGN_Center) {
                 x += static_cast<float>(static_cast<int32_t>(std::trunc(destWidth - line.width)) / 2);
@@ -661,18 +774,57 @@ namespace dx::extension {
                 }
                 Glyph g = glyphOf(font, c);
                 if (g.texture && g.width > 0 && g.height > 0) {
-                    const Color& col = state.useColor ? state.color : context.textColor;
-                    drawTile(g.texture, std::trunc(x + 0.1f), std::trunc(y + 0.1f), g.width, g.height, g.u, g.v, g.width, g.height, col, style, false);
-                    if (state.underline && gc::underlineHeight(this) > 0) {
-                        static UObject* solid = nullptr;
-                        if (!solid) {
-                            solid = objects::loadObject("Extension.Solid", nullptr);
-                            objects::ensureLoaded(solid);
+                    if (y + g.height > clipTop) {
+                        if (useFastGlyph) {
+                            if (!g.texture->loaded) {
+                                objects::ensureLoaded(g.texture);
+                            }
+                            float gx = std::trunc(x + 0.1f);
+                            float gy = std::trunc(y + 0.1f);
+                            float left = gx;
+                            float top = gy;
+                            float right = gx + g.width;
+                            float bottom = gy + g.height;
+                            float su = g.u;
+                            float sv = g.v;
+                            if (left < pixelClipLeft) {
+                                su += (pixelClipLeft - left);
+                                left = pixelClipLeft;
+                            }
+                            if (top < pixelClipTop) {
+                                sv += (pixelClipTop - top);
+                                top = pixelClipTop;
+                            }
+                            if (right > clipRight) {
+                                right = clipRight;
+                            }
+                            if (bottom > clipBottom) {
+                                bottom = clipBottom;
+                            }
+                            left = std::floor(left);
+                            top = std::floor(top);
+                            right = std::floor(right);
+                            bottom = std::floor(bottom);
+                            if (right > left && bottom > top) {
+                                LinearColor lc = state.useColor ? toLinear(state.color) : baseLinear;
+                                canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, lc, style, false);
+                            }
+                        } else {
+                            const Color& col = state.useColor ? state.color : context.textColor;
+                            drawTile(g.texture, std::trunc(x + 0.1f), std::trunc(y + 0.1f), g.width, g.height, g.u, g.v, g.width, g.height, col, style, false);
                         }
-                        float width = g.width - 1.0f;
-                        float height = gc::underlineHeight(this);
-                        if (solid && width > 0) {
-                            drawTile(solid, std::trunc(x + 0.1f), std::trunc(y + g.height - gc::baselineOffset(this) + 0.1f), width, height, 0, 0, width, height, col, style, false);
+                        if (state.underline && gc::underlineHeight(this) > 0) {
+                            const Color& col = state.useColor ? state.color : context.textColor;
+                            static UObject* solid = nullptr;
+                            if (!solid) {
+                                solid = objects::loadObject("Extension.Solid", nullptr);
+                                objects::ensureLoaded(solid);
+                            }
+                            float width = g.width - 1.0f;
+                            float height = gc::underlineHeight(this);
+                            if (solid && width > 0) {
+                                drawTile(solid, std::trunc(x + 0.1f), std::trunc(y + g.height - gc::baselineOffset(this) + 0.1f), width, height, 0, 0, width, height, col, style, false);
+                            }
                         }
                     }
                 }

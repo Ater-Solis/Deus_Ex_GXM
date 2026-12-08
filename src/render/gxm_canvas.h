@@ -19,7 +19,7 @@ namespace dx {
 
         void begin(int width, int height);
         void flush();
-        void resetTextureCache() { lastTex = nullptr; }
+        void resetTextureCache();
 
         float width() const override;
         float height() const override;
@@ -30,7 +30,31 @@ namespace dx {
         void drawLine(float x1, float y1, float x2, float y2, LinearColor color) override;
 
     private:
-        void prepare(uint32_t texture, BlendStyle style, bool masked, Primitive primitive);
+        static constexpr size_t TexCacheSize = 32;
+        static constexpr size_t MaxBuckets = 16;
+
+        struct TexCacheEntry {
+            UTexture* tex = nullptr;
+            bool reqMasked = false;
+            uint32_t id = 0;
+            float w = 1.0f;
+            float h = 1.0f;
+            bool masked = false;
+        };
+
+        struct BatchBucket {
+            uint32_t texture = 0;
+            BlendStyle style = BlendStyle::Normal;
+            bool masked = false;
+            Primitive primitive = Primitive::Triangles;
+            float minX = 0.0f;
+            float minY = 0.0f;
+            float maxX = 0.0f;
+            float maxY = 0.0f;
+            std::vector<GLVertex> verts;
+        };
+
+        BatchBucket& acquireBucket(uint32_t texture, BlendStyle style, bool masked, Primitive primitive, float x0, float y0, float x1, float y1);
 
         GxmRenderDevice& device;
         GxmTextureCache& textures;
@@ -39,18 +63,13 @@ namespace dx {
         Mat4 cachedOrtho {};
         bool clipping = false;
         int clipRect[4] = {};
-        uint32_t currentTexture = 0;
-        BlendStyle currentStyle = BlendStyle::Normal;
-        bool currentMasked = false;
-        Primitive currentPrimitive = Primitive::Triangles;
-        UTexture* lastTex = nullptr;
-        bool lastTexReqMasked = false;
-        uint32_t lastTexId = 0;
-        float lastTexW = 1.0f;
-        float lastTexH = 1.0f;
-        bool lastTexMasked = false;
-        std::vector<GLVertex> vertices;
+        TexCacheEntry texCache[TexCacheSize] {};
+        BatchBucket buckets[MaxBuckets] {};
+        size_t activeBuckets = 0;
     };
+
+    void vitaResetCanvasProf();
+    void vitaReadCanvasProf(int& flushes, double& flushMs);
 }
 
 #endif

@@ -1062,7 +1062,9 @@ namespace dx {
             }
             actor::Location(a) = newLocation;
             actor::OldLocation(a) = newLocation;
-            collisionHash.update(a);
+            if (!test) {
+                collisionHash.update(a);
+            }
             setLocationZone(a, newLocation, test);
         }
         return result;
@@ -1094,25 +1096,104 @@ namespace dx {
         if ((actor::bCollideActors(a) || actor::bCollideWorld(a)) && !movingBrush && deltaSize > 0) {
             uint32_t flags = 0;
             if (actor::bCollideActors(a)) {
-                flags |= TRACE_Pawns | TRACE_Movers | TRACE_Others;
+                flags |= TRACE_Movers | TRACE_Others;
+                if (!(test && ignorePawns)) {
+                    flags |= TRACE_Pawns;
+                }
             }
             if (actor::bCollideWorld(a)) {
                 flags |= TRACE_Level | TRACE_LevelGeometry | TRACE_Movers;
             }
-            hits = multiLineCheck(location, location + testDelta, cylinderExtent(a), nullptr, flags);
-            hits.erase(std::remove_if(hits.begin(), hits.end(), [a](const CheckResult& candidate) {
-                return candidate.actor == a;
-            }),
-                hits.end());
-            if (actor::bCollideWorld(a) || actor::bBlockActors(a) || actor::bBlockPlayers(a)) {
-                for (const CheckResult& candidate : hits) {
-                    UObject* other = candidate.actor;
-                    bool pawnLike = isPawn(other) || other->isA(engineClasses().decoration);
-                    if ((!ignorePawns || actor::bStatic(other) || !pawnLike) && (!ignoreBases || !isBasedOn(a, other)) && !isBasedOn(other, a)) {
-                        maybeTouched = true;
-                        if (isBlockedBy(a, other)) {
-                            hit = candidate;
-                            break;
+            if (test && (actor::bCollideWorld(a) || actor::bBlockActors(a) || actor::bBlockPlayers(a))) {
+                // Fast no-allocation single-blocking-hit path for speculative testMove() probes
+                Vector endPos = location + testDelta;
+                Vector extent = cylinderExtent(a);
+                float bestTime = 1.0f;
+                Vector actorEnd = endPos;
+                bool onlyMovers = false;
+                if (flags & (TRACE_Level | TRACE_LevelGeometry)) {
+                    CheckResult bspHit;
+                    if (bspLineCheck(bspHit, location, endPos, extent, 0)) {
+                        float distance = (bspHit.location - location).size();
+                        float dilation = 1.0f;
+                        if (distance > 0) {
+                            dilation = std::min(1.0f, bspHit.time * (distance + 5.0f) / distance);
+                        }
+                        actorEnd = location + (endPos - location) * dilation;
+                        onlyMovers = bspHit.time < 0.01f;
+                        if (isBlockedBy(a, bspHit.actor)) {
+                            hit = bspHit;
+                            bestTime = bspHit.time;
+                        }
+                    }
+                }
+                if (flags & (TRACE_Pawns | TRACE_Movers | TRACE_Others)) {
+                    Vector boxMin { std::min(location.x, actorEnd.x) - extent.x, std::min(location.y, actorEnd.y) - extent.y, std::min(location.z, actorEnd.z) - extent.z };
+                    Vector boxMax { std::max(location.x, actorEnd.x) + extent.x, std::max(location.y, actorEnd.y) + extent.y, std::max(location.z, actorEnd.z) + extent.z };
+                    for (UObject* other : collisionHash.query(boxMin, boxMax)) {
+                        if (!other || other == a || other->destroyed || !actor::bCollideActors(other)) {
+                            continue;
+                        }
+                        if (onlyMovers && !isMover(other)) {
+                            continue;
+                        }
+                        if (!isBlockedBy(a, other)) {
+                            continue;
+                        }
+                        bool pawnLike = isPawn(other) || other->isA(engineClasses().decoration);
+                        if ((ignorePawns && !actor::bStatic(other) && pawnLike) || (ignoreBases && isBasedOn(a, other)) || isBasedOn(other, a)) {
+                            continue;
+                        }
+                        bool brush = isBrush(other);
+                        if (!brush) {
+                            Vector oloc = actor::Location(other);
+                            float orad = actor::CollisionRadius(other);
+                            float oht = actor::CollisionHeight(other);
+                            if (oloc.x + orad < boxMin.x || oloc.x - orad > boxMax.x || oloc.y + orad < boxMin.y || oloc.y - orad > boxMax.y || oloc.z + oht < boxMin.z || oloc.z - oht > boxMax.z) {
+                                continue;
+                            }
+                        }
+                        if (!actorCollides(other, nullptr, flags)) {
+                            continue;
+                        }
+                        float time = 1.0f;
+                        Vector normal;
+                        bool collided = false;
+                        int32_t node = -1;
+                        if (brush) {
+                            collided = brushTrace(other, location, actorEnd, extent, time, normal, &node);
+                        } else {
+                            collided = cylinderTrace(other, location, actorEnd, extent, time, normal);
+                        }
+                        if (collided) {
+                            float scaledTime = time * ((actorEnd - location).size() / std::max((endPos - location).size(), 1e-6f));
+                            if (scaledTime < bestTime) {
+                                bestTime = scaledTime;
+                                hit.actor = other;
+                                hit.time = scaledTime;
+                                hit.normal = normal;
+                                hit.location = location + (endPos - location) * scaledTime;
+                                hit.item = node;
+                            }
+                        }
+                    }
+                }
+            } else {
+                hits = multiLineCheck(location, location + testDelta, cylinderExtent(a), nullptr, flags);
+                hits.erase(std::remove_if(hits.begin(), hits.end(), [a](const CheckResult& candidate) {
+                    return candidate.actor == a;
+                }),
+                    hits.end());
+                if (actor::bCollideWorld(a) || actor::bBlockActors(a) || actor::bBlockPlayers(a)) {
+                    for (const CheckResult& candidate : hits) {
+                        UObject* other = candidate.actor;
+                        bool pawnLike = isPawn(other) || other->isA(engineClasses().decoration);
+                        if ((!ignorePawns || actor::bStatic(other) || !pawnLike) && (!ignoreBases || !isBasedOn(a, other)) && !isBasedOn(other, a)) {
+                            maybeTouched = true;
+                            if (isBlockedBy(a, other)) {
+                                hit = candidate;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1171,7 +1252,9 @@ namespace dx {
         }
         actor::Location(a) = actor::Location(a) + finalDelta;
         actor::Rotation(a) = rotation;
-        collisionHash.update(a);
+        if (!test) {
+            collisionHash.update(a);
+        }
         if (!test) {
             UObject* hitActor = hit.actor;
             if (hitActor && hitActor != levelInfo && !isBasedOn(a, hitActor)) {
