@@ -1525,6 +1525,7 @@ namespace dx {
         constexpr uint16_t VCF_Decal        = 1 << 7;
         constexpr uint16_t VCF_Fragment     = 1 << 8;
         constexpr uint16_t VCF_Animal       = 1 << 9;
+        constexpr uint16_t VCF_TinyDebris   = 1 << 10;
         VitaClassCacheEntry vitaClassCache[256];
 
         inline uint16_t getVitaClassFlags(UClass* cls)
@@ -1547,12 +1548,14 @@ namespace dx {
             static const Name nameBd("BloodDrop");
             static const Name nameFf("FleshFragment");
             static const Name nameFc("FireComet");
+            static const Name nameSc("ShellCasing");
             static const Name namePg("ParticleGenerator");
             static const Name namePi("ParticleIterator");
             static const Name nameDc("Decal");
             static const Name nameTk("Tick");
             uint16_t f = 0;
             bool isHeavyGib = false;
+            bool isTinyDebris = false;
             for (const UStruct* s = cls; s; s = s->superStruct()) {
                 if (s->name == nameSP) f |= VCF_ScriptedPawn;
                 else if (s->name == nameAn) f |= VCF_Animal;
@@ -1560,7 +1563,8 @@ namespace dx {
                 else if (s->name == nameMv) f |= VCF_Mover;
                 else if (s->name == nameCp) f |= VCF_ConPlay;
                 else if (s->name == namePn) f |= VCF_Pawn;
-                else if (s->name == nameBd || s->name == nameFf || s->name == nameFc) isHeavyGib = true;
+                else if (s->name == nameBd || s->name == nameFf || s->name == nameSc) { isHeavyGib = true; isTinyDebris = true; }
+                else if (s->name == nameFc) isHeavyGib = true;
                 else if (s->name == nameFr) f |= VCF_Fragment;
                 else if (s->name == nameEf || s->name == namePg || s->name == namePi) f |= VCF_Effect;
                 else if (s->name == nameDc) f |= VCF_Decal;
@@ -1568,6 +1572,9 @@ namespace dx {
             if (isHeavyGib) {
                 f &= static_cast<uint16_t>(~VCF_Fragment);
                 f |= VCF_Effect;
+            }
+            if (isTinyDebris) {
+                f |= VCF_TinyDebris;
             }
             if (cls->findFunction(nameTk) != nullptr) {
                 f |= VCF_HasClassTick;
@@ -1686,6 +1693,7 @@ namespace dx {
                 vitaActiveTickCount = actors.size();
             }
             const size_t loopCount = rebuildActive ? (actors.size() > firstDynamicActor ? actors.size() - firstDynamicActor : 0) : vitaActiveTickIndices.size();
+            int vitaTinyDebrisTicked = 0;
             for (size_t idx = 0; idx < loopCount; idx++) {
                 size_t i = rebuildActive ? (firstDynamicActor + idx) : vitaActiveTickIndices[idx];
                 if (i >= actors.size()) {
@@ -1709,7 +1717,15 @@ namespace dx {
                             if (rebuildActive) vitaActiveTickIndices.push_back(i);
                             continue;
                         }
-                        if (sDist > 400.0f) {
+                        // Stationary owner's floor shadow hasn't moved: re-trace only every 32 frames as a safety net
+                        if (aOwner && !aOwner->destroyed
+                            && (actor::Physics(aOwner) == PHYS_None || actor::Velocity(aOwner).sizeSquared() < 1.0f)) {
+                            if (((frame + static_cast<uint32_t>(i)) & 31u) != 0u) {
+                                if (rebuildActive) vitaActiveTickIndices.push_back(i);
+                                continue;
+                            }
+                            actorDelta = std::min(delta * 4.0f, 0.25f);
+                        } else if (sDist > 400.0f) {
                             if (((frame + static_cast<uint32_t>(i)) & 7u) != 0u) {
                                 if (rebuildActive) vitaActiveTickIndices.push_back(i);
                                 continue;
@@ -1766,7 +1782,13 @@ namespace dx {
                         }
                         actorDelta = std::min(delta * 4.0f, 0.25f);
                     } else if (cf & VCF_Effect) {
-                        if (actor::DistanceFromPlayer(a) > 250.0f) {
+                        if ((cf & VCF_TinyDebris) && vitaTinyDebrisTicked >= 10) {
+                            if (((frame + static_cast<uint32_t>(i)) & 7u) != 0u) {
+                                if (rebuildActive) vitaActiveTickIndices.push_back(i);
+                                continue;
+                            }
+                            actorDelta = std::min(delta * 8.0f, 0.25f);
+                        } else if (actor::DistanceFromPlayer(a) > 250.0f) {
                             if (((frame + static_cast<uint32_t>(i)) & 3u) != 0u) {
                                 if (rebuildActive) vitaActiveTickIndices.push_back(i);
                                 continue;
@@ -1778,6 +1800,9 @@ namespace dx {
                                 continue;
                             }
                             actorDelta = std::min(delta * 2.0f, 0.15f);
+                        }
+                        if (cf & VCF_TinyDebris) {
+                            vitaTinyDebrisTicked++;
                         }
                     } else if (!(cf & (VCF_Mover | VCF_ConPlay | VCF_Pawn))) {
                         // Provably dormant non-pawn actor fast skip (zero behavioral change)

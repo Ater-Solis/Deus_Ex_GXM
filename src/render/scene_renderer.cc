@@ -653,6 +653,8 @@ namespace dx {
         }
         gpuMeshCache.clear();
         gpuMeshDraws.clear();
+        gpuMeshUniformPool.clear();
+        meshMaskedSlotCache.clear();
 #ifdef DX_VITA_GXM
         dx::gxm::drainDeferredFrees();
 #endif
@@ -2275,6 +2277,33 @@ namespace dx {
     {
 #ifdef __vita__
         bool prof = (view.recursion == 0);
+        bool preculled = false;
+        if (prof && !view.isPortal) {
+            // Ensure visibleStamp & leafStamp are stamped for THIS frame's view before culling actors
+            // (drawSky() runs before drawFrameContent and advances visibleStamp for the skybox!).
+            auto tg0 = std::chrono::steady_clock::now();
+            bool gatherCacheHit = (view.visibility
+                && view.visibility.get() == cachedGatherVis
+                && view.visibility->generation == cachedGatherGen
+                && view.zoneMask == cachedGatherZoneMask);
+            if (!gatherCacheHit) {
+                gatherVisible(view);
+                if (view.visibility) {
+                    cachedGatherVis = view.visibility.get();
+                    cachedGatherGen = view.visibility->generation;
+                    cachedGatherZoneMask = view.zoneMask;
+                } else {
+                    cachedGatherVis = nullptr;
+                }
+            }
+            vitaProf.worldGatherMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+            auto tc0 = std::chrono::steady_clock::now();
+            cullActorsVita(actors, view, viewActor);
+            vitaProf.actorCullMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            vitaProf.actorDrawn += static_cast<int>(scratchCandidates.size());
+            beginPreposeActorsVita(scratchCandidates, view);
+            preculled = true;
+        }
         auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 #endif
         device->useShader();
@@ -2283,8 +2312,10 @@ namespace dx {
         drawLevelGeometry(view, false);
 #ifdef __vita__
         auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+        drawActors(actors, view, viewActor, occlude, preculled);
+#else
+        drawActors(actors, view, viewActor, occlude, false);
 #endif
-        drawActors(actors, view, viewActor, occlude);
 #ifdef __vita__
         auto t2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 #endif
@@ -3616,7 +3647,7 @@ namespace dx {
                     device->bindTexture(renderMode == RenderMode::LightingOnly ? device->whiteTexture() : draw.texture);
                     lastKey = draw.key;
                 }
-                device->setMeshUniforms(draw.uniforms);
+                device->setMeshUniforms(gpuMeshUniformPool[draw.uniformIdx]);
 #ifdef DX_VITA_GXM
                 if (draw.dynVerts) {
                     device->drawGpuVertices(draw.dynVerts, draw.count);
@@ -3628,6 +3659,7 @@ namespace dx {
 #endif
             }
             gpuMeshDraws.clear();
+            gpuMeshUniformPool.clear();
             device->setBlend(BlendMode::Opaque);
         }
 #endif
@@ -3798,7 +3830,7 @@ namespace dx {
                     } else {
                         uint32_t mode = (pg.drawFlags & PF_Masked) ? 3u : 0u;
                         uint64_t drawKey = (static_cast<uint64_t>(pg.texId) << 8) | mode;
-                        gpuMeshDraws.push_back({ pg.vao, pg.count, nullptr, pg.drawFlags, pg.texId, drawKey, u });
+                        pushGpuMeshDraw(pg.vao, pg.count, nullptr, pg.drawFlags, pg.texId, drawKey, u);
                     }
                 }
                 vitaProf.meshFastHits++;
@@ -3881,7 +3913,7 @@ namespace dx {
                             } else {
                                 uint32_t mode = (fg.drawFlags & PF_Masked) ? 3u : 0u;
                                 uint64_t drawKey = (static_cast<uint64_t>(fg.texId) << 8) | mode;
-                                gpuMeshDraws.push_back({ fg.vao, fg.count, nullptr, fg.drawFlags, fg.texId, drawKey, u });
+                                pushGpuMeshDraw(fg.vao, fg.count, nullptr, fg.drawFlags, fg.texId, drawKey, u);
                             }
                         }
                         vitaProf.meshFastHits++;
@@ -4283,7 +4315,7 @@ namespace dx {
             } else {
                 uint32_t mode = (flags & PF_Masked) ? 3u : 0u;
                 uint64_t drawKey = (static_cast<uint64_t>(info->id) << 8) | mode;
-                gpuMeshDraws.push_back({ g.vao, g.count, g.dynVerts, drawFlags, info->id, drawKey, u });
+                pushGpuMeshDraw(g.vao, g.count, g.dynVerts, drawFlags, info->id, drawKey, u);
             }
         }
         vitaProf.meshFastHits++;
@@ -4632,13 +4664,13 @@ namespace dx {
                         if (g.translucent) {
                             queueTranslucentGpuMesh(g.flags, g.texture, g.staticVao, g.staticCount, u, nullptr);
                         } else {
-                            gpuMeshDraws.push_back({ g.staticVao, g.staticCount, nullptr, g.flags, g.texture, g.key, u });
+                            pushGpuMeshDraw(g.staticVao, g.staticCount, nullptr, g.flags, g.texture, g.key, u);
                         }
                     } else if (g.dynVerts && g.dynFrame == sceneFrame && g.dynCount > 0) {
                         if (g.translucent) {
                             queueTranslucentGpuMesh(g.flags, g.texture, 0, g.dynCount, u, g.dynVerts);
                         } else {
-                            gpuMeshDraws.push_back({ 0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u });
+                            pushGpuMeshDraw(0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u);
                         }
                     } else if (!g.vertices.empty()) {
                         size_t bytes = g.vertices.size() * sizeof(GLVertex);
@@ -4649,7 +4681,7 @@ namespace dx {
                             if (g.translucent) {
                                 queueTranslucentGpuMesh(g.flags, g.texture, 0, count, u, gpuMem);
                             } else {
-                                gpuMeshDraws.push_back({ 0, count, gpuMem, g.flags, g.texture, g.key, u });
+                                pushGpuMeshDraw(0, count, gpuMem, g.flags, g.texture, g.key, u);
                             }
                         }
                     }
@@ -4756,13 +4788,13 @@ namespace dx {
                         if (g.translucent) {
                             queueTranslucentGpuMesh(g.flags, g.texture, g.staticVao, g.staticCount, u, nullptr);
                         } else {
-                            gpuMeshDraws.push_back({ g.staticVao, g.staticCount, nullptr, g.flags, g.texture, g.key, u });
+                            pushGpuMeshDraw(g.staticVao, g.staticCount, nullptr, g.flags, g.texture, g.key, u);
                         }
                     } else if (g.dynVerts && g.dynFrame == sceneFrame && g.dynCount > 0) {
                         if (g.translucent) {
                             queueTranslucentGpuMesh(g.flags, g.texture, 0, g.dynCount, u, g.dynVerts);
                         } else {
-                            gpuMeshDraws.push_back({ 0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u });
+                            pushGpuMeshDraw(0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u);
                         }
                     } else if (!g.vertices.empty()) {
                         size_t bytes = g.vertices.size() * sizeof(GLVertex);
@@ -4773,7 +4805,7 @@ namespace dx {
                             if (g.translucent) {
                                 queueTranslucentGpuMesh(g.flags, g.texture, 0, count, u, gpuMem);
                             } else {
-                                gpuMeshDraws.push_back({ 0, count, gpuMem, g.flags, g.texture, g.key, u });
+                                pushGpuMeshDraw(0, count, gpuMem, g.flags, g.texture, g.key, u);
                             }
                         }
                     }
@@ -5723,12 +5755,10 @@ namespace dx {
             static_cast<unsigned>(warmedActors.size()), static_cast<unsigned>(meshCount), static_cast<unsigned>(texCount), elapsedMs);
     }
 
-    void SceneRenderer::preposeActorsVita(const std::vector<UObject*>& candidates, const View& view)
-    {
-        auto tpSetup0 = std::chrono::steady_clock::now();
+    struct SceneRenderer::VitaPreposeState {
         static constexpr size_t MaxVitaSlots = 16;
         static constexpr size_t MaxVitaLights = 4;
-        struct PoseJob {
+        struct VitaPoseJob {
             UObject* actor;
             UMesh* mesh;
             ULodMesh* lodMesh;
@@ -5741,7 +5771,7 @@ namespace dx {
             float targetSubset;
             int32_t vertexSubset;
             int32_t nonMorph;
-            MeshDrawCache* cache;
+            SceneRenderer::MeshDrawCache* cache;
             MeshPoseCaches* poseCache;
             // Lighting & emission inputs (fixed inline arrays: zero heap allocs)
             Vector viewLocation;
@@ -5766,21 +5796,23 @@ namespace dx {
 #ifdef DX_VITA_GXM
             bool useGpuLocal = false;
             bool needSpecialWorld = false;
+            bool skipEmit = false;
             GpuMeshUniforms gpuUniforms {};
 #endif
         };
 
-        auto runJob = [](const PoseJob& job,
-                          std::vector<MeshTriangle>& lodTriangles,
-                          std::vector<float>& lodAlphas,
-                          std::vector<Vector>& pose,
-                          std::vector<Vector>& normals,
-                          std::vector<Vector>& world,
-                          std::vector<Vector>& worldNormals,
-                          std::vector<size_t>& slotGroups,
-                          std::vector<Vector>& lit,
-                          std::vector<uint8_t>& litDone) {
-            MeshDrawCache& cache = *job.cache;
+        static void runVitaPoseJob(const VitaPoseJob& job,
+            std::vector<MeshTriangle>& lodTriangles,
+            std::vector<float>& lodAlphas,
+            std::vector<Vector>& pose,
+            std::vector<Vector>& normals,
+            std::vector<Vector>& world,
+            std::vector<Vector>& worldNormals,
+            std::vector<size_t>& slotGroups,
+            std::vector<Vector>& lit,
+            std::vector<uint8_t>& litDone)
+        {
+            SceneRenderer::MeshDrawCache& cache = *job.cache;
 #ifdef DX_VITA_GXM
             if (job.useGpuLocal) {
                 if (job.needPose) {
@@ -5822,18 +5854,28 @@ namespace dx {
                     }
                     bool needNormals = !job.unlitActor || cache.hasEnv;
                     if (needNormals) {
-                        normals.assign(pose.size(), Vector {});
+                        const size_t pSize = pose.size();
+                        normals.assign(pSize, Vector {});
+                        const Vector* pData = pose.data();
+                        Vector* nData = normals.data();
                         for (const MeshTriangle& triangle : *triangleSource) {
-                            if (static_cast<size_t>(triangle.vertex[0]) >= pose.size() || static_cast<size_t>(triangle.vertex[1]) >= pose.size() || static_cast<size_t>(triangle.vertex[2]) >= pose.size()) {
+                            size_t i0 = static_cast<size_t>(triangle.vertex[0]);
+                            size_t i1 = static_cast<size_t>(triangle.vertex[1]);
+                            size_t i2 = static_cast<size_t>(triangle.vertex[2]);
+                            if (i0 >= pSize || i1 >= pSize || i2 >= pSize) {
                                 continue;
                             }
-                            const Vector& a = pose[static_cast<size_t>(triangle.vertex[0])];
-                            const Vector& b = pose[static_cast<size_t>(triangle.vertex[1])];
-                            const Vector& c = pose[static_cast<size_t>(triangle.vertex[2])];
-                            Vector normal = (b - a).cross(c - a);
-                            normals[static_cast<size_t>(triangle.vertex[0])] += normal;
-                            normals[static_cast<size_t>(triangle.vertex[1])] += normal;
-                            normals[static_cast<size_t>(triangle.vertex[2])] += normal;
+                            const Vector& a = pData[i0];
+                            const Vector& b = pData[i1];
+                            const Vector& c = pData[i2];
+                            float bx = b.x - a.x, by = b.y - a.y, bz = b.z - a.z;
+                            float cx = c.x - a.x, cy = c.y - a.y, cz = c.z - a.z;
+                            float nx = by * cz - bz * cy;
+                            float ny = bz * cx - bx * cz;
+                            float nz = bx * cy - by * cx;
+                            nData[i0].x += nx; nData[i0].y += ny; nData[i0].z += nz;
+                            nData[i1].x += nx; nData[i1].y += ny; nData[i1].z += nz;
+                            nData[i2].x += nx; nData[i2].y += ny; nData[i2].z += nz;
                         }
                     } else {
                         normals.clear();
@@ -5889,15 +5931,42 @@ namespace dx {
                         }
                     }
                 }
+                if (job.skipEmit) {
+                    for (SceneRenderer::EmittedGroup& g : cache.groups) {
+                        g.dynVerts = nullptr;
+                        g.dynCount = 0;
+                        g.dynFrame = 0;
+                        if (!g.staticVao && !g.vertices.empty()) {
+                            size_t bytes = g.vertices.size() * sizeof(GLVertex);
+                            GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                            if (gpuMem) {
+                                std::memcpy(gpuMem, g.vertices.data(), bytes);
+                                g.dynVerts = gpuMem;
+                                g.dynCount = static_cast<int32_t>(g.vertices.size());
+                                g.dynFrame = job.sceneFrame;
+                            }
+                        }
+                    }
+                    cache.gpuLocal = true;
+                    cache.gpuUniforms = job.gpuUniforms;
+                    cache.cacheable = job.cacheable;
+                    cache.cachedFrame = job.sceneFrame;
+                    return;
+                }
                 const std::vector<MeshTriangle>* triangleSource = cache.lodTriangles ? &cache.triangles : job.baseTriangles;
                 const std::vector<Vector>& lp = cache.localPose;
                 const std::vector<Vector>& ln = cache.localNormals;
-                for (EmittedGroup& g : cache.groups) {
+                const Vector* lpData = lp.data();
+                const Vector* lnData = ln.data();
+                const size_t lpSize = lp.size();
+                const size_t lnSize = ln.size();
+                for (SceneRenderer::EmittedGroup& g : cache.groups) {
                     g.vertices.clear();
                 }
                 size_t usedGroups = 0;
                 slotGroups.assign(job.slotCount * 4, 0);
                 bool usedEnv = false;
+                const size_t reserveVerts = triangleSource->size() * 3;
                 for (const MeshTriangle& triangle : *triangleSource) {
                     uint32_t flags = triangle.polyFlags | job.actorFlags;
                     if (flags & PF_Invisible) {
@@ -5930,7 +5999,7 @@ namespace dx {
                         if (usedGroups >= cache.groups.size()) {
                             cache.groups.emplace_back();
                         }
-                        EmittedGroup& group = cache.groups[usedGroups++];
+                        SceneRenderer::EmittedGroup& group = cache.groups[usedGroups++];
                         group.key = (static_cast<uint64_t>(info->id) << 8) | mode;
                         group.flags = flags & (PF_Translucent | PF_Modulated | PF_Masked);
                         group.texture = info->id;
@@ -5940,33 +6009,43 @@ namespace dx {
                         group.cull = false;
                         group.gpuParam2 = modulated ? 2.0f : (unlit ? 1.0f : 0.0f);
                         group.gpuParam3 = (flags & PF_Environment) ? 1.0f : 0.0f;
+                        if (group.vertices.capacity() < reserveVerts) {
+                            group.vertices.reserve(reserveVerts);
+                        }
                         groupNumber = usedGroups;
                     }
                     std::vector<GLVertex>& out = cache.groups[groupNumber - 1].vertices;
-                    if (out.capacity() < triangleSource->size() * 3) {
-                        out.reserve(triangleSource->size() * 3);
+                    size_t i0 = static_cast<size_t>(triangle.vertex[0]);
+                    size_t i1 = static_cast<size_t>(triangle.vertex[1]);
+                    size_t i2 = static_cast<size_t>(triangle.vertex[2]);
+                    if (i0 >= lpSize || i1 >= lpSize || i2 >= lpSize) {
+                        continue;
                     }
+                    size_t base = out.size();
+                    out.resize(base + 3);
+                    GLVertex* dst = out.data() + base;
+                    const size_t idxs[3] = { i0, i1, i2 };
+                    constexpr float inv256 = 1.0f / 256.0f;
                     for (int i = 0; i < 3; i++) {
-                        size_t index = static_cast<size_t>(triangle.vertex[i]);
-                        if (index >= lp.size()) {
-                            break;
+                        size_t idx = idxs[i];
+                        GLVertex& v = dst[i];
+                        v.x = lpData[idx].x;
+                        v.y = lpData[idx].y;
+                        v.z = lpData[idx].z;
+                        if (idx < lnSize) {
+                            v.nx = lnData[idx].x;
+                            v.ny = lnData[idx].y;
+                            v.nz = lnData[idx].z;
+                        } else {
+                            v.nx = 0.0f; v.ny = 0.0f; v.nz = 1.0f;
                         }
-                        GLVertex& vertex = out.emplace_back();
-                        vertex.x = lp[index].x;
-                        vertex.y = lp[index].y;
-                        vertex.z = lp[index].z;
-                        if (index < ln.size()) {
-                            vertex.nx = ln[index].x;
-                            vertex.ny = ln[index].y;
-                            vertex.nz = ln[index].z;
-                        }
-                        vertex.u = triangle.u[i] / 256.0f;
-                        vertex.v = triangle.v[i] / 256.0f;
-                        vertex.r = vertex.g = vertex.b = vertex.a = 1.0f;
+                        v.u = static_cast<float>(triangle.u[i]) * inv256;
+                        v.v = static_cast<float>(triangle.v[i]) * inv256;
+                        v.r = 1.0f; v.g = 1.0f; v.b = 1.0f; v.a = 1.0f;
                     }
                 }
                 for (size_t gi = 0; gi < usedGroups; gi++) {
-                    EmittedGroup& g = cache.groups[gi];
+                    SceneRenderer::EmittedGroup& g = cache.groups[gi];
                     g.dynVerts = nullptr;
                     g.dynCount = 0;
                     g.dynFrame = 0;
@@ -6078,7 +6157,7 @@ namespace dx {
             const std::vector<Vector>& meshWorld = cache.world;
             const std::vector<Vector>& meshNormals = cache.worldNormals;
 
-            for (EmittedGroup& g : cache.groups) {
+            for (SceneRenderer::EmittedGroup& g : cache.groups) {
                 g.vertices.clear();
             }
             size_t usedGroups = 0;
@@ -6134,7 +6213,7 @@ namespace dx {
                     if (usedGroups >= cache.groups.size()) {
                         cache.groups.emplace_back();
                     }
-                    EmittedGroup& group = cache.groups[usedGroups++];
+                    SceneRenderer::EmittedGroup& group = cache.groups[usedGroups++];
                     group.key = (static_cast<uint64_t>(info->id) << 8) | mode;
                     group.flags = flags & (PF_Translucent | PF_Modulated | PF_Masked);
                     group.texture = info->id;
@@ -6181,14 +6260,98 @@ namespace dx {
             cache.cacheable = job.cacheable;
             cache.hasEnv = usedEnv;
             cache.cachedFrame = job.sceneFrame;
-        };
+        }
 
-        static std::vector<PoseJob> jobs;
+        struct VitaPreposePool {
+            struct Worker {
+                SDL_Thread* thread = nullptr;
+                SDL_sem* startSem = nullptr;
+                SDL_sem* doneSem = nullptr;
+                int coreMask = 0x10000;
+                const std::vector<VitaPoseJob>* jobs = nullptr;
+                std::atomic<size_t>* nextJob = nullptr;
+            };
+            Worker workers[3];
+            bool hasCore3 = false;
+            bool init = false;
+            std::atomic<size_t> sharedNextJob { 0 };
+            std::vector<VitaPoseJob> jobs;
+            bool launched[3] = { false, false, false };
+            bool active = false;
+            std::chrono::steady_clock::time_point workStart {};
+
+            void ensureInit()
+            {
+                if (init) {
+                    return;
+                }
+                init = true;
+                auto entry = [](void* arg) -> int {
+                    Worker* w = static_cast<Worker*>(arg);
+                    if (sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, w->coreMask) < 0 && w->coreMask == 0x80000) {
+                        sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, 0x40000);
+                    }
+                    std::vector<MeshTriangle> lodTriangles;
+                    std::vector<float> lodAlphas;
+                    std::vector<Vector> pose;
+                    std::vector<Vector> normals;
+                    std::vector<Vector> world;
+                    std::vector<Vector> worldNormals;
+                    std::vector<size_t> slotGroups;
+                    std::vector<Vector> lit;
+                    std::vector<uint8_t> litDone;
+                    while (true) {
+                        SDL_SemWait(w->startSem);
+                        const auto& list = *w->jobs;
+                        const size_t total = list.size();
+                        while (true) {
+                            size_t i = w->nextJob->fetch_add(1, std::memory_order_relaxed);
+                            if (i >= total) {
+                                break;
+                            }
+                            runVitaPoseJob(list[i], lodTriangles, lodAlphas, pose, normals, world, worldNormals, slotGroups, lit, litDone);
+                        }
+                        SDL_SemPost(w->doneSem);
+                    }
+                    return 0;
+                };
+                int origMask = sceKernelGetThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF);
+                if (sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, 0x80000) >= 0) {
+                    hasCore3 = true;
+                    sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, origMask);
+                }
+                int numWorkers = hasCore3 ? 3 : 2;
+                const int masks[3] = { 0x20000, 0x40000, 0x80000 };
+                const char* names[3] = { "pose_w0", "pose_w1", "pose_w2" };
+                for (int k = 0; k < numWorkers; k++) {
+                    workers[k].coreMask = masks[k];
+                    workers[k].startSem = SDL_CreateSemaphore(0);
+                    workers[k].doneSem = SDL_CreateSemaphore(0);
+                    workers[k].thread = SDL_CreateThread(entry, names[k], &workers[k]);
+                }
+            }
+        };
+        static VitaPreposePool& pool()
+        {
+            static VitaPreposePool instance;
+            return instance;
+        }
+    };
+
+    void SceneRenderer::beginPreposeActorsVita(const std::vector<UObject*>& candidates, const View& view)
+    {
+        auto tpSetup0 = std::chrono::steady_clock::now();
+        using VitaPoseJob = VitaPreposeState::VitaPoseJob;
+        auto& vitaPreposePool = VitaPreposeState::pool();
+        static constexpr size_t MaxVitaSlots = VitaPreposeState::MaxVitaSlots;
+        static constexpr size_t MaxVitaLights = VitaPreposeState::MaxVitaLights;
+        std::vector<VitaPoseJob>& jobs = vitaPreposePool.jobs;
         static std::vector<MeshPoseCaches*> usedPoseCaches;
         static std::vector<MeshDrawCache*> usedDrawCaches;
         jobs.clear();
         usedPoseCaches.clear();
         usedDrawCaches.clear();
+        vitaPreposePool.active = false;
         float fovBias = static_cast<float>(std::tan(static_cast<double>(view.fov) * 0.008726646259971648));
         float resFactor = static_cast<float>(static_cast<double>(frameWidth) * 0.00109375 + 0.3) * 0.65f;
         UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
@@ -6315,7 +6478,6 @@ namespace dx {
                 usedPoseCaches.push_back(pc);
             }
             usedDrawCaches.push_back(&cache);
-            releaseMeshCacheVbos(cache);
 
             // Resolve cached actor lights on Core 1 (short refresh cadence near dynamic lights + O(1) live refresh of cached dynamic lights)
             Vector lightPos = actor::Location(actor);
@@ -6359,7 +6521,7 @@ namespace dx {
             float clampedGlow = std::clamp(0.5f * scaleGlow + static_cast<float>(glow) / 256.0f, 0.0f, 1.0f);
 
             jobs.emplace_back();
-            PoseJob& job = jobs.back();
+            VitaPoseJob& job = jobs.back();
             job.actor = actor;
             job.mesh = mesh;
             job.lodMesh = lodMesh;
@@ -6388,10 +6550,16 @@ namespace dx {
             job.slotCount = skinCount + 1;
             uint32_t maskedSlotMask = 0;
             if (job.baseTriangles) {
-                for (const MeshTriangle& t : *job.baseTriangles) {
-                    if ((t.polyFlags & PF_Masked) && t.textureIndex >= 0 && t.textureIndex < 16) {
-                        maskedSlotMask |= (1u << static_cast<uint32_t>(t.textureIndex));
+                auto mit = meshMaskedSlotCache.find(mesh);
+                if (mit != meshMaskedSlotCache.end()) {
+                    maskedSlotMask = mit->second;
+                } else {
+                    for (const MeshTriangle& t : *job.baseTriangles) {
+                        if ((t.polyFlags & PF_Masked) && t.textureIndex >= 0 && t.textureIndex < 16) {
+                            maskedSlotMask |= (1u << static_cast<uint32_t>(t.textureIndex));
+                        }
                     }
+                    meshMaskedSlotCache.emplace(mesh, maskedSlotMask);
                 }
             }
             for (size_t i = 0; i < job.slotCount; i++) {
@@ -6470,9 +6638,71 @@ namespace dx {
                     }
                 }
                 u.lightCount = lc;
+
+                // Preserve existing GPU-local groups & VRAM VBOs when animation frame, LOD, and skins haven't changed!
+                bool sameGroups = reuseGpuLocalPose && !cache.groups.empty()
+                    && cache.actorFlags == actorFlags && cache.unlitActor == unlitActor
+                    && cache.slotInfo.size() == job.slotCount && cache.slotFlags.size() == job.slotCount;
+                if (sameGroups) {
+                    for (size_t si = 0; si < job.slotCount; si++) {
+                        if (cache.slotInfo[si] != job.slotInfo[si] || cache.slotFlags[si] != job.slotFlags[si]) {
+                            sameGroups = false;
+                            break;
+                        }
+                    }
+                }
+                if (sameGroups) {
+                    bool allStaticVao = true;
+                    for (const EmittedGroup& g : cache.groups) {
+                        if (!g.staticVao && !g.vertices.empty()) {
+                            allStaticVao = false;
+                            break;
+                        }
+                    }
+                    if (allStaticVao) {
+                        cache.transform = transform;
+                        cache.gpuUniforms = u;
+                        cache.actorFlags = actorFlags;
+                        cache.unlitActor = unlitActor;
+                        cache.scaleGlow = scaleGlow;
+                        cache.glowScale = clampedGlow;
+                        cache.ambient = ambient;
+                        cache.eye = view.location;
+                        cache.cacheable = job.cacheable;
+                        cache.cachedFrame = sceneFrame;
+                        if (job.needSpecialWorld && lodMesh && !lodMesh->specialFaces.empty()) {
+                            const std::vector<Vector>& lpCur = cache.localPose;
+                            if (cache.world.size() < lpCur.size()) {
+                                cache.world.resize(lpCur.size());
+                            }
+                            const MeshFace& face = lodMesh->specialFaces.front();
+                            for (int i = 0; i < 3; i++) {
+                                size_t vi = face.wedge[i];
+                                if (!lodMesh->remapAnimVerts.empty() && vi < lodMesh->remapAnimVerts.size()) {
+                                    vi = lodMesh->remapAnimVerts[vi];
+                                }
+                                if (vi < lpCur.size()) {
+                                    const Vector& p = lpCur[vi];
+                                    cache.world[vi] = transform.origin + transform.x * p.x + transform.y * p.y + transform.z * p.z;
+                                }
+                            }
+                        }
+                        jobs.pop_back();
+                        continue;
+                    }
+                    job.skipEmit = true;
+                } else {
+                    releaseMeshCacheVbos(cache);
+                }
+            } else {
+                releaseMeshCacheVbos(cache);
             }
+#else
+            releaseMeshCacheVbos(cache);
 #endif
 
+            cache.slotInfo.assign(job.slotInfo, job.slotInfo + job.slotCount);
+            cache.slotFlags.assign(job.slotFlags, job.slotFlags + job.slotCount);
             cache.actorFlags = actorFlags;
             cache.unlitActor = unlitActor;
             cache.scaleGlow = scaleGlow;
@@ -6487,114 +6717,65 @@ namespace dx {
             return;
         }
 
-        struct PoolWorker {
-            SDL_Thread* thread = nullptr;
-            SDL_sem* startSem = nullptr;
-            SDL_sem* doneSem = nullptr;
-            int coreMask = 0x10000;
-            const std::vector<PoseJob>* jobs = nullptr;
-            std::atomic<size_t>* nextJob = nullptr;
-            decltype(runJob)* fn = nullptr;
-        };
-        static PoolWorker workers[3];
-        static bool hasCore3 = false;
-        static std::atomic<size_t> sharedNextJob { 0 };
-        static bool poolInit = false;
-        if (!poolInit) {
-            poolInit = true;
-            auto entry = [](void* arg) -> int {
-                PoolWorker* w = static_cast<PoolWorker*>(arg);
-                if (sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, w->coreMask) < 0 && w->coreMask == 0x80000) {
-                    sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, 0x40000);
-                }
-                std::vector<MeshTriangle> lodTriangles;
-                std::vector<float> lodAlphas;
-                std::vector<Vector> pose;
-                std::vector<Vector> normals;
-                std::vector<Vector> world;
-                std::vector<Vector> worldNormals;
-                std::vector<size_t> slotGroups;
-                std::vector<Vector> lit;
-                std::vector<uint8_t> litDone;
-                while (true) {
-                    SDL_SemWait(w->startSem);
-                    const auto& list = *w->jobs;
-                    const size_t total = list.size();
-                    while (true) {
-                        size_t i = w->nextJob->fetch_add(1, std::memory_order_relaxed);
-                        if (i >= total) {
-                            break;
-                        }
-                        (*w->fn)(list[i], lodTriangles, lodAlphas, pose, normals, world, worldNormals, slotGroups, lit, litDone);
-                    }
-                    SDL_SemPost(w->doneSem);
-                }
-                return 0;
-            };
-            // Probe if 4th core (CapUnlocker, 0x80000) is available
-            int origMask = sceKernelGetThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF);
-            if (sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, 0x80000) >= 0) {
-                hasCore3 = true;
-                sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, origMask);
-            }
-            int numWorkers = hasCore3 ? 3 : 2;
-            const int masks[3] = { 0x20000, 0x40000, 0x80000 };
-            const char* names[3] = { "pose_w0", "pose_w1", "pose_w2" };
-            for (int k = 0; k < numWorkers; k++) {
-                workers[k].coreMask = masks[k];
-                workers[k].startSem = SDL_CreateSemaphore(0);
-                workers[k].doneSem = SDL_CreateSemaphore(0);
-                workers[k].thread = SDL_CreateThread(entry, names[k], &workers[k]);
-            }
-        }
-
+        vitaPreposePool.ensureInit();
         size_t n = jobs.size();
-        sharedNextJob.store(0, std::memory_order_relaxed);
-        bool launched[3] = { false, false, false };
-        int maxLaunch = hasCore3 ? 3 : 2;
+        vitaPreposePool.sharedNextJob.store(0, std::memory_order_relaxed);
+        vitaPreposePool.launched[0] = vitaPreposePool.launched[1] = vitaPreposePool.launched[2] = false;
+        int maxLaunch = vitaPreposePool.hasCore3 ? 3 : 2;
         for (int k = 0; k < maxLaunch; k++) {
-            if (workers[k].thread && n >= static_cast<size_t>(k + 2)) {
-                workers[k].jobs = &jobs;
-                workers[k].nextJob = &sharedNextJob;
-                workers[k].fn = &runJob;
-                SDL_SemPost(workers[k].startSem);
-                launched[k] = true;
+            if (vitaPreposePool.workers[k].thread && n >= static_cast<size_t>(k + 1)) {
+                vitaPreposePool.workers[k].jobs = &jobs;
+                vitaPreposePool.workers[k].nextJob = &vitaPreposePool.sharedNextJob;
+                SDL_SemPost(vitaPreposePool.workers[k].startSem);
+                vitaPreposePool.launched[k] = true;
             }
         }
+        vitaPreposePool.active = true;
+        vitaPreposePool.workStart = tpSetup1;
+    }
+
+    void SceneRenderer::finishPreposeActorsVita()
+    {
+        auto& vitaPreposePool = VitaPreposeState::pool();
+        if (!vitaPreposePool.active) {
+            return;
+        }
+        auto tJoin0 = std::chrono::steady_clock::now();
+        const auto& jobs = vitaPreposePool.jobs;
+        const size_t n = jobs.size();
         while (true) {
-            size_t i = sharedNextJob.fetch_add(1, std::memory_order_relaxed);
+            size_t i = vitaPreposePool.sharedNextJob.fetch_add(1, std::memory_order_relaxed);
             if (i >= n) {
                 break;
             }
-            runJob(jobs[i], scratchLodTriangles, scratchLodAlphas, scratchPose, scratchNormals, scratchWorld, scratchWorldNormals, scratchSlotGroups, scratchLit, scratchLitDone);
+            VitaPreposeState::runVitaPoseJob(jobs[i], scratchLodTriangles, scratchLodAlphas, scratchPose, scratchNormals, scratchWorld, scratchWorldNormals, scratchSlotGroups, scratchLit, scratchLitDone);
         }
+        int maxLaunch = vitaPreposePool.hasCore3 ? 3 : 2;
         for (int k = 0; k < maxLaunch; k++) {
-            if (launched[k]) {
-                SDL_SemWait(workers[k].doneSem);
+            if (vitaPreposePool.launched[k]) {
+                SDL_SemWait(vitaPreposePool.workers[k].doneSem);
+                vitaPreposePool.launched[k] = false;
             }
         }
-        vitaProf.preposeWorkMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpSetup1).count();
+        vitaPreposePool.active = false;
+        vitaProf.preposeWorkMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tJoin0).count();
     }
-#endif
 
-    void SceneRenderer::drawActors(const std::vector<UObject*>& actors, const View& view, UObject* viewActor, bool occlude)
+    void SceneRenderer::preposeActorsVita(const std::vector<UObject*>& candidates, const View& view)
     {
-        device->useShader();
-        device->setViewProj(view.viewProj);
-        device->setPan(0, 0);
-        device->setTint(1, 1, 1, 1);
-        device->setDepthTest(true);
-        device->setDepthFunc(DepthFunc::LessEqual);
-        device->setFrontFace(!view.mirrored);
+        beginPreposeActorsVita(candidates, view);
+        finishPreposeActorsVita();
+    }
+
+    void SceneRenderer::cullActorsVita(const std::vector<UObject*>& actors, const View& view, UObject* viewActor)
+    {
         bool behindView = false;
         if (viewActor && viewActor->data && viewActor->isA(namePawn)) {
             behindView = pawn::bBehindView(viewActor) != 0;
         }
         std::vector<UObject*>& candidates = scratchCandidates;
         candidates.clear();
-#ifdef __vita__
-        bool profActors = (view.recursion == 0);
-        auto ta0 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+        scratchIterActors.clear();
         // Incremental renderable actor cache:
         // - Static actors are scanned ONCE per level (eliminates 16ms full-level rescans every 60f and every combat spawn/destroy!).
         // - Newly spawned dynamic actors are appended incrementally; destroyed ones are pruned in place.
@@ -6804,28 +6985,8 @@ namespace dx {
                 if (!closeFx && !sphereReachesVisible(view, ownerLoc, isLaser ? 640.0f : 256.0f)) {
                     continue;
                 }
-                int emittedParticles = 0;
-                const int maxParticles = isLaser ? 64 : (closeFx ? 24 : 14);
-                setActorOrder(actor, view);
-                bool iterated = iteratorHook(actor, [&](UObject* item) {
-                    if (emittedParticles >= maxParticles) {
-                        return;
-                    }
-                    if (!closeFx && !isLaser) {
-                        if (!inFrustum(view, actor::Location(item), actorRadius(item))) {
-                            return;
-                        }
-                    }
-                    if (levelData.levelInfo) {
-                        actor::LastRenderTime(item) = levelinfo::TimeSeconds(levelData.levelInfo);
-                    }
-                    currentDistance = (actor::Location(item) - view.location).sizeSquared();
-                    drawActor(item, view);
-                    emittedParticles++;
-                });
-                if (iterated) {
-                    continue;
-                }
+                scratchIterActors.push_back(actor);
+                continue;
             }
             Vector loc = actor::Location(actor);
             Vector rel = loc - view.location;
@@ -6899,7 +7060,72 @@ namespace dx {
             candidates.push_back(actor);
         }
         }
+    }
+#endif
+
+    void SceneRenderer::drawActors(const std::vector<UObject*>& actors, const View& view, UObject* viewActor, bool occlude, bool preculled)
+    {
+        device->useShader();
+        device->setViewProj(view.viewProj);
+        device->setPan(0, 0);
+        device->setTint(1, 1, 1, 1);
+        device->setDepthTest(true);
+        device->setDepthFunc(DepthFunc::LessEqual);
+        device->setFrontFace(!view.mirrored);
+        std::vector<UObject*>& candidates = scratchCandidates;
+#ifdef __vita__
+        bool profActors = (view.recursion == 0);
+        auto ta0 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+        if (!preculled) {
+            cullActorsVita(actors, view, viewActor);
+        }
+        auto ta1 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+        if (profActors && !view.isPortal) {
+            if (preculled) {
+                finishPreposeActorsVita();
+            } else {
+                vitaProf.actorDrawn += static_cast<int>(candidates.size());
+                preposeActorsVita(candidates, view);
+            }
+        }
+        if (!scratchIterActors.empty() && iteratorHook) {
+            static const Name nameLaserEmitter("LaserEmitter");
+            for (UObject* actor : scratchIterActors) {
+                if (!actor || actor->destroyed || !actor->data) {
+                    continue;
+                }
+                bool isLaser = actor->isA(nameLaserEmitter);
+                Vector ownerLoc = actor::Location(actor);
+                float ownerDistSq = (ownerLoc - view.location).sizeSquared();
+                bool closeFx = ownerDistSq < 400.0f * 400.0f;
+                int emittedParticles = 0;
+                const int maxParticles = isLaser ? 64 : (closeFx ? 24 : 14);
+                setActorOrder(actor, view);
+                iteratorHook(actor, [&](UObject* item) {
+                    if (emittedParticles >= maxParticles) {
+                        return;
+                    }
+                    if (!closeFx && !isLaser) {
+                        if (!inFrustum(view, actor::Location(item), actorRadius(item))) {
+                            return;
+                        }
+                    }
+                    if (levelData.levelInfo) {
+                        actor::LastRenderTime(item) = levelinfo::TimeSeconds(levelData.levelInfo);
+                    }
+                    currentDistance = (actor::Location(item) - view.location).sizeSquared();
+                    drawActor(item, view);
+                    emittedParticles++;
+                });
+            }
+        }
 #else
+        (void)preculled;
+        bool behindView = false;
+        if (viewActor && viewActor->data && viewActor->isA(namePawn)) {
+            behindView = pawn::bBehindView(viewActor) != 0;
+        }
+        candidates.clear();
         for (UObject* actor : actors) {
             if (!actor || actor->destroyed) {
                 continue;
@@ -6954,13 +7180,6 @@ namespace dx {
         if (occlude) {
             cullOccluded(candidates, view);
         }
-#ifdef __vita__
-        auto ta1 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-        if (profActors && !view.isPortal) {
-            vitaProf.actorDrawn += static_cast<int>(candidates.size());
-            preposeActorsVita(candidates, view);
-        }
-#endif
         std::vector<UObject*>& decals = scratchDecals;
         decals.clear();
         for (UObject* actor : candidates) {
@@ -7001,7 +7220,9 @@ namespace dx {
 #ifdef __vita__
         if (profActors) {
             auto ta3 = std::chrono::steady_clock::now();
-            vitaProf.actorCullMs += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
+            if (!preculled) {
+                vitaProf.actorCullMs += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
+            }
             vitaProf.actorDrawMs += std::chrono::duration<double, std::milli>(ta2 - ta1).count();
             vitaProf.actorFlushMs += std::chrono::duration<double, std::milli>(ta3 - ta2).count();
         }

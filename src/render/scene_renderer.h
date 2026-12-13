@@ -421,8 +421,12 @@ namespace dx {
         bool surfaceFog(int32_t surfIndex, const View& view);
         void drawFog(const Batch& batch, const View& view, int32_t onlyNode);
         Vector meshFog(const Vector& point, const View& view, size_t count) const;
-        void drawActors(const std::vector<UObject*>& actors, const View& view, UObject* viewActor, bool occlude);
+        void drawActors(const std::vector<UObject*>& actors, const View& view, UObject* viewActor, bool occlude, bool preculled = false);
 #ifdef __vita__
+        struct VitaPreposeState;
+        void cullActorsVita(const std::vector<UObject*>& actors, const View& view, UObject* viewActor);
+        void beginPreposeActorsVita(const std::vector<UObject*>& candidates, const View& view);
+        void finishPreposeActorsVita();
         void preposeActorsVita(const std::vector<UObject*>& candidates, const View& view);
         bool nearDynamicLight(const Vector& pos) const;
         void buildPrebuiltVisibility(ViewVisibility& vis, uint64_t zoneMask);
@@ -600,11 +604,20 @@ namespace dx {
             const GLVertex* dynVerts = nullptr;
             uint32_t flags = 0;
             uint32_t texture = 0;
+            uint32_t uniformIdx = 0;
             uint64_t key = 0;
-            GpuMeshUniforms uniforms {};
         };
         std::unordered_map<GpuMeshKey, GpuMeshAsset, GpuMeshKeyHash> gpuMeshCache;
         std::vector<GpuMeshDraw> gpuMeshDraws;
+        std::vector<GpuMeshUniforms> gpuMeshUniformPool;
+        std::vector<UObject*> scratchIterActors;
+        std::unordered_map<UMesh*, uint32_t> meshMaskedSlotCache;
+        inline void pushGpuMeshDraw(uint32_t vao, int32_t count, const GLVertex* dynVerts, uint32_t flags, uint32_t texture, uint64_t key, const GpuMeshUniforms& u)
+        {
+            uint32_t idx = static_cast<uint32_t>(gpuMeshUniformPool.size());
+            gpuMeshUniformPool.push_back(u);
+            gpuMeshDraws.push_back({ vao, count, dynVerts, flags, texture, idx, key });
+        }
         const ViewVisibility* cachedGatherVis = nullptr;
         uint64_t cachedGatherGen = 0;
         uint64_t cachedGatherZoneMask = 0;
