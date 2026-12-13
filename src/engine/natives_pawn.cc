@@ -719,7 +719,11 @@ namespace dx {
             float close = threshold * threshold;
             float moveSize = std::max(200.0f, actor::CollisionRadius(self));
             float moveSquared = moveSize * moveSize;
+#ifdef __vita__
+            int ticks = 36;
+#else
             int ticks = 100;
+#endif
             while (moving) {
                 Vector direction = destination - actor::Location(self);
                 float distance = direction.sizeSquared();
@@ -768,7 +772,11 @@ namespace dx {
             float close = threshold * threshold;
             float moveSize = std::max(200.0f, actor::CollisionRadius(self));
             float moveSquared = moveSize * moveSize;
+#ifdef __vita__
+            int ticks = 36;
+#else
             int ticks = 100;
+#endif
             while (moving) {
                 Vector direction = destination - actor::Location(self);
                 float distance = direction.sizeSquared();
@@ -829,7 +837,11 @@ namespace dx {
             if (!objects::editorMode()) {
                 moveSize = pawn::bCanJump(self) ? std::max(128.0f, actor::CollisionRadius(self)) : actor::CollisionRadius(self);
             }
+#ifdef __vita__
+            int ticks = 36;
+#else
             int ticks = 100;
+#endif
             float moveSquared = moveSize * moveSize;
             float maxZ = actor::CollisionHeight(self);
             if (goal) {
@@ -1125,7 +1137,8 @@ namespace dx {
             navigationpoint::prevOrdered(node) = nullptr;
             navigationpoint::bEndPoint(node) = 0;
             if (navigationpoint::bSpecialCost(node)) {
-                vm::Call call(node, Name("SpecialCost"));
+                static const Name nameSpecialCost("SpecialCost");
+                vm::Call call(node, nameSpecialCost);
                 call.obj(self).run();
                 navigationpoint::cost(node) = call.returnValue() ? *reinterpret_cast<int32_t*>(call.returnValue()) : 0;
             } else {
@@ -1179,17 +1192,28 @@ namespace dx {
         bool findEndPoint(SortedPathList& list, UObject* self, int& startAnchor)
         {
             Vector view = eyePoint(self);
+#ifdef __vita__
+            int tested = 0;
+#endif
             while (list.numPoints > 0) {
                 UObject* node = list.path[0];
-                if (world().fastLineCheck(actor::Location(node), view) && pointReachable(self, actor::Location(node), true)) {
-                    list.dist[0] = truncate(std::sqrt(static_cast<double>(list.dist[0])));
-                    if (list.dist[0] < std::max(48, truncate(static_cast<double>(actor::CollisionRadius(self)))) && std::abs(actor::Location(node).z - actor::Location(self).z) < actor::CollisionHeight(self)) {
-                        startAnchor = 1;
-                    } else {
-                        navigationpoint::bEndPoint(node) = 1;
-                        navigationpoint::bestPathWeight(node) = list.dist[0];
+                if (world().fastLineCheck(actor::Location(node), view)) {
+#ifdef __vita__
+                    if (tested >= 4) {
+                        return false;
                     }
-                    return true;
+                    tested++;
+#endif
+                    if (pointReachable(self, actor::Location(node), true)) {
+                        list.dist[0] = truncate(std::sqrt(static_cast<double>(list.dist[0])));
+                        if (list.dist[0] < std::max(48, truncate(static_cast<double>(actor::CollisionRadius(self)))) && std::abs(actor::Location(node).z - actor::Location(self).z) < actor::CollisionHeight(self)) {
+                            startAnchor = 1;
+                        } else {
+                            navigationpoint::bEndPoint(node) = 1;
+                            navigationpoint::bestPathWeight(node) = list.dist[0];
+                        }
+                        return true;
+                    }
                 }
                 list.removePath(0);
             }
@@ -1368,6 +1392,37 @@ namespace dx {
             return World::current && world().level && navigationList() && !world().level->reachSpecs.empty();
         }
 
+#ifdef __vita__
+        struct VitaPathFailSlot {
+            ULevel* level = nullptr;
+            UObject* pawn = nullptr;
+            UObject* goal = nullptr;
+            uint64_t frame = 0;
+            Vector loc {};
+        };
+        static VitaPathFailSlot vitaFindPathFail[64];
+        static VitaPathFailSlot vitaRandDestFail[64];
+
+        inline bool vitaPathFailRecent(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc)
+        {
+            const VitaPathFailSlot& s = table[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            uint64_t f = world().frame;
+            return s.level == world().level && s.pawn == self && s.goal == goal
+                && f >= s.frame && (f - s.frame) < 5u
+                && (loc - s.loc).sizeSquared() < 16.0f * 16.0f;
+        }
+
+        inline void vitaPathFailRecord(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc)
+        {
+            VitaPathFailSlot& s = table[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            s.level = world().level;
+            s.pawn = self;
+            s.goal = goal;
+            s.frame = world().frame;
+            s.loc = loc;
+        }
+#endif
+
         bool findPathTo(UObject* self, const Vector& destination, bool singlePath, UObject*& bestPath, bool clear)
         {
             bestPath = nullptr;
@@ -1375,6 +1430,11 @@ namespace dx {
                 return false;
             }
             Vector real = actor::Location(self);
+#ifdef __vita__
+            if (vitaPathFailRecent(vitaFindPathFail, self, nullptr, real)) {
+                return false;
+            }
+#endif
             SortedPathList endPoints;
             SortedPathList destPoints;
             int startAnchor = 0;
@@ -1396,13 +1456,24 @@ namespace dx {
                 expandAnchor(endPoints, self);
             }
             if (!endAnchor) {
+#ifdef __vita__
+                int tested = 0;
+#endif
                 for (int32_t j = 0; j < destPoints.numPoints; j++) {
                     UObject* node = destPoints.path[static_cast<size_t>(j)];
-                    if (world().fastLineCheck(destination, actor::Location(node)) && world().farMoveActor(self, actor::Location(node), true, false) && pointReachable(self, destination, true)) {
-                        endAnchor = 1;
-                        destPoints.path[0] = node;
-                        destPoints.dist[0] = truncate(std::sqrt(static_cast<double>(destPoints.dist[static_cast<size_t>(j)])));
-                        break;
+                    if (world().fastLineCheck(destination, actor::Location(node))) {
+#ifdef __vita__
+                        if (tested >= 4) {
+                            break;
+                        }
+                        tested++;
+#endif
+                        if (world().farMoveActor(self, actor::Location(node), true, false) && pointReachable(self, destination, true)) {
+                            endAnchor = 1;
+                            destPoints.path[0] = node;
+                            destPoints.dist[0] = truncate(std::sqrt(static_cast<double>(destPoints.dist[static_cast<size_t>(j)])));
+                            break;
+                        }
                     }
                 }
             }
@@ -1420,6 +1491,9 @@ namespace dx {
                 }
             }
             moveBack(self, real);
+#ifdef __vita__
+            vitaPathFailRecord(vitaFindPathFail, self, nullptr, real);
+#endif
             return false;
         }
 
@@ -1435,6 +1509,11 @@ namespace dx {
                 return findPathTo(self, destination, singlePath, bestPath, clear);
             }
             Vector real = actor::Location(self);
+#ifdef __vita__
+            if (vitaPathFailRecent(vitaFindPathFail, self, goal, real)) {
+                return false;
+            }
+#endif
             SortedPathList endPoints;
             SortedPathList destPoints;
             int startAnchor = 0;
@@ -1463,13 +1542,24 @@ namespace dx {
                 expandAnchor(endPoints, self);
             }
             if (!endAnchor) {
+#ifdef __vita__
+                int tested = 0;
+#endif
                 for (int32_t j = 0; j < destPoints.numPoints; j++) {
                     UObject* node = destPoints.path[static_cast<size_t>(j)];
-                    if (world().fastLineCheck(actor::Location(goal), actor::Location(node)) && world().farMoveActor(self, actor::Location(node), true, false) && actorReachable(self, goal, true)) {
-                        endAnchor = 1;
-                        destPoints.path[0] = node;
-                        destPoints.dist[0] = truncate(std::sqrt(static_cast<double>(destPoints.dist[static_cast<size_t>(j)])));
-                        break;
+                    if (world().fastLineCheck(actor::Location(goal), actor::Location(node))) {
+#ifdef __vita__
+                        if (tested >= 4) {
+                            break;
+                        }
+                        tested++;
+#endif
+                        if (world().farMoveActor(self, actor::Location(node), true, false) && actorReachable(self, goal, true)) {
+                            endAnchor = 1;
+                            destPoints.path[0] = node;
+                            destPoints.dist[0] = truncate(std::sqrt(static_cast<double>(destPoints.dist[static_cast<size_t>(j)])));
+                            break;
+                        }
                     }
                 }
                 if (!endAnchor && pawn::bHunting(self)) {
@@ -1488,18 +1578,27 @@ namespace dx {
                     return true;
                 }
                 moveBack(self, real);
+#ifdef __vita__
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real);
+#endif
                 return false;
             }
             findVisiblePaths(endPoints, self, actor::Location(goal), destPoints, clear, startAnchor, endAnchor);
             expandAnchor(destPoints, self);
             if (!endAnchor && !findEndPoint(destPoints, self, endAnchor)) {
                 moveBack(self, real);
+#ifdef __vita__
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real);
+#endif
                 return false;
             }
             UObject* result = nullptr;
             navigationpoint::visitedWeight(endPoints.path[0]) = endPoints.dist[0];
             if (!breadthPathFrom(self, endPoints.path[0], result, singlePath, calcMoveFlags(self))) {
                 moveBack(self, real);
+#ifdef __vita__
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real);
+#endif
                 return false;
             }
             moveBack(self, real);
@@ -1735,7 +1834,11 @@ namespace dx {
             }
             bool result = false;
             int moving = 1;
+#ifdef __vita__
+            int ticks = 36;
+#else
             int ticks = 100;
+#endif
             Vector best = original;
             int previous = distanceBand(minimumSquared, maximumSquared, (original - focus).sizeSquared());
             int mode = 0;
@@ -1880,17 +1983,28 @@ namespace dx {
                 return;
             }
             tries = std::max(tries, 1);
+#ifdef __vita__
+            tries = std::min(tries, 5);
+#endif
             if (multiplier < 0.0001f) {
                 multiplier = 0.0001f;
             } else if (!(multiplier < 1.0f)) {
                 multiplier = 1.0f;
             }
             Vector best = actor::Location(self);
+#ifdef __vita__
+            if (vitaPathFailRecent(vitaRandDestFail, self, nullptr, best)) {
+                *destination = best;
+                vm::retBool(result, false);
+                return;
+            }
+#endif
             uint8_t physics = actor::Physics(self);
             bool usePitch = !(physics == PHYS_Walking || (physics == PHYS_Swimming && !waterZone(zoneOf(self))));
             bool found = false;
+            static const Name nameRandomBiasedRotation("RandomBiasedRotation");
             for (; tries > 0; tries--) {
-                vm::Call call(self, Name("RandomBiasedRotation"));
+                vm::Call call(self, nameRandomBiasedRotation);
                 call.i(centralYaw).f(yawDistribution).i(centralPitch).f(pitchDistribution).run();
                 Rotator rotation = call.returnValue() ? *reinterpret_cast<Rotator*>(call.returnValue()) : Rotator {};
                 int32_t pitch = usePitch ? rotation.pitch : 0;
@@ -1899,6 +2013,11 @@ namespace dx {
                     break;
                 }
             }
+#ifdef __vita__
+            if (!found) {
+                vitaPathFailRecord(vitaRandDestFail, self, nullptr, actor::Location(self));
+            }
+#endif
             *destination = best;
             vm::retBool(result, found);
         }

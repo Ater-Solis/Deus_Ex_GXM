@@ -749,16 +749,25 @@ namespace dx {
                 if (*reinterpret_cast<uint32_t*>(elem + p.bActive)) {
                     actor::DrawScale(proxy) = *reinterpret_cast<float*>(elem + p.drawScale);
                     actor::ScaleGlow(proxy) = *reinterpret_cast<float*>(elem + p.scaleGlow);
+#ifdef __vita__
+                    (void)world;
+                    actor::Location(proxy) = *reinterpret_cast<const Vector*>(elem + p.location);
+                    if (iterator->outer && iterator->outer->data) {
+                        region(proxy) = region(iterator->outer);
+                    }
+                    return proxy;
+#else
                     if (setVisualProxyTransform(world, proxy, iterator->outer, *reinterpret_cast<const Vector*>(elem + p.location), nullptr)) {
                         return proxy;
                     }
                     deleteParticle(iterator, index);
+#endif
                 }
             }
             return iterator->outer;
         }
 
-        UObject* laserCurrentItem(World& world, UObject* iterator, int32_t index, int32_t maxItems)
+        UObject* laserCurrentItem(World&, UObject* iterator, int32_t index, int32_t maxItems)
         {
             const LaserOffsets& l = laserOffsets(iterator);
             UObject* proxy = *reinterpret_cast<UObject**>(iterator->data + l.proxy);
@@ -801,7 +810,11 @@ namespace dx {
                 prevLoc = q;
                 prevRand = n;
             }
-            setVisualProxyTransform(world, proxy, iterator->outer, point, &rotation);
+            actor::Location(proxy) = point;
+            actor::Rotation(proxy) = rotation;
+            if (iterator->outer && iterator->outer->data) {
+                region(proxy) = region(iterator->outer);
+            }
             Vector& savedLoc = *reinterpret_cast<Vector*>(iterator->data + l.savedLoc);
             Rotator& savedRot = *reinterpret_cast<Rotator*>(iterator->data + l.savedRot);
             int32_t& nextItem = *reinterpret_cast<int32_t*>(iterator->data + l.nextItem);
@@ -810,7 +823,8 @@ namespace dx {
                 savedRot = rotation;
             }
             if (++nextItem == maxItems) {
-                setVisualProxyTransform(world, proxy, iterator->outer, savedLoc, &savedRot);
+                actor::Location(proxy) = savedLoc;
+                actor::Rotation(proxy) = savedRot;
             }
             return proxy;
         }
@@ -1132,11 +1146,13 @@ namespace dx {
             }
             int32_t& index = *reinterpret_cast<int32_t*>(field(iterator, "Index"));
             int32_t& maxItems = *reinterpret_cast<int32_t*>(field(iterator, "MaxItems"));
+            bool isParticle = iterator->isA(nameParticleIterator);
+            bool isLaser = !isParticle && iterator->isA(nameLaserIterator);
             for (index = 0; index < maxItems; index++) {
                 UObject* item = iterator->outer;
-                if (iterator->isA(nameParticleIterator)) {
+                if (isParticle) {
                     item = particleCurrentItem(world, iterator, index);
-                } else if (iterator->isA(nameLaserIterator)) {
+                } else if (isLaser) {
                     item = laserCurrentItem(world, iterator, index, maxItems);
                 }
                 emit(item);

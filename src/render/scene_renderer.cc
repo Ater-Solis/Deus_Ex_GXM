@@ -68,6 +68,12 @@ namespace dx {
             int actorDrawn = 0;
             int meshFastHits = 0;
             int meshMisses = 0;
+            double drawGpuStaticMs = 0.0;
+            double drawMeshWithMs = 0.0;
+            double drawBrushMs = 0.0;
+            double drawSpriteMs = 0.0;
+            double drawDecalMs = 0.0;
+            int skyActorsCount = 0;
             int frames = 0;
         };
         struct VitaRenderable {
@@ -595,6 +601,8 @@ namespace dx {
             portalVisCache[i].visibility.reset();
             portalVisCache[i].model = nullptr;
         }
+        skyVisCache.visibility.reset();
+        skyVisCache.model = nullptr;
         vitaRenderables.clear();
         vitaRenderableSet.clear();
         vitaRenderablesLevel = nullptr;
@@ -658,6 +666,7 @@ namespace dx {
         meshBatchExtras.clear();
         actorLightCache.clear();
         lights.clear();
+        nonStaticLights.clear();
         lightPrepared.clear();
         lightColors.clear();
         lightIndex.clear();
@@ -2019,7 +2028,13 @@ namespace dx {
 #endif
         }
         bool skyActive = levelData.hasBackdrop;
+#ifdef __vita__
+        // Mirror portals (drawMirrors) are disabled on Vita, so never skip PF_Mirrored color draws
+        // or write depth-only black over mirrored glass windows / floors.
+        bool mirrorsActive = false;
+#else
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
+#endif
 #ifdef __vita__
         const bool usePrebuilt = (view.recursion == 0 && view.visibility
             && view.visibility->prebuiltValid
@@ -2235,6 +2250,7 @@ namespace dx {
             device->drawStaticRanges(geometry, firsts, counts, ranges);
             device->setBlend(BlendMode::Modulated);
             device->setFlags(extra);
+            device->bindTexture(device->whiteTexture());
             device->setTint(0.5f, 0.5f, 0.5f, 1);
             device->drawStaticRanges(geometry, firsts, counts, ranges);
             device->setTint(1, 1, 1, 1);
@@ -2315,7 +2331,32 @@ namespace dx {
         sky.zoneMask = skyIndex != 0 ? (1ull << (skyIndex & 63)) : ~0ull;
         sky.mirrored = frame.mirrored;
         sky.recursion = frame.recursion + 1;
+#ifdef __vita__
+        if (skyVisCache.visibility && skyVisCache.model == levelData.model && skyVisCache.zoneMask == sky.zoneMask
+            && (sky.location - skyVisCache.eye).sizeSquared() < 16.0f * 16.0f
+            && sky.axes.xAxis.dot(skyVisCache.fwd) > 0.96f) {
+            sky.visibility = skyVisCache.visibility;
+        } else {
+            View skyWide = makeView(actor::Location(skyZone), axes, std::min(frame.fov + 12.0f, 120.0f), sceneNearPlane);
+            skyWide.zoneMask = sky.zoneMask;
+            skyWide.mirrored = sky.mirrored;
+            skyWide.recursion = sky.recursion;
+            occludeView(skyWide, nullptr);
+            if (skyWide.visibility) {
+                static uint64_t nextSkyGen = 2000000;
+                skyWide.visibility->generation = nextSkyGen++;
+                buildPrebuiltVisibility(*skyWide.visibility, sky.zoneMask);
+                sky.visibility = skyWide.visibility;
+                skyVisCache.model = levelData.model;
+                skyVisCache.zoneMask = sky.zoneMask;
+                skyVisCache.eye = sky.location;
+                skyVisCache.fwd = sky.axes.xAxis;
+                skyVisCache.visibility = sky.visibility;
+            }
+        }
+#else
         occludeView(sky, &frame.visibility->backdropSpans);
+#endif
         device->useShader();
         View plain;
         applyClip(plain);
@@ -2331,16 +2372,21 @@ namespace dx {
                     if (!actor || actor->destroyed || !actor->data || actor::bHidden(actor)) {
                         continue;
                     }
+                    if (actor::DrawType(actor) == 0 && !actor::RenderIteratorClass(actor)) {
+                        continue;
+                    }
                     uint8_t* region = actor::Region(actor);
-                    if (*reinterpret_cast<UObject**>(region)) {
-                        uint8_t z = region[sizeof(UObject*) + sizeof(int32_t)];
-                        if (z != 0 && z != skyIndex) {
-                            continue;
-                        }
+                    if (!*reinterpret_cast<UObject**>(region)) {
+                        continue;
+                    }
+                    uint8_t z = region[sizeof(UObject*) + sizeof(int32_t)];
+                    if (z != skyIndex) {
+                        continue;
                     }
                     cachedSkyActors.push_back(actor);
                 }
             }
+            vitaProf.skyActorsCount += static_cast<int>(cachedSkyActors.size());
             if (!cachedSkyActors.empty()) {
                 drawActors(cachedSkyActors, sky, viewActor, false);
             }
@@ -2928,18 +2974,17 @@ namespace dx {
                 consider(model->lights[i], 0);
             }
         }
-        for (UObject* light : lights) {
+        for (UObject* light : nonStaticLights) {
             if (lightConsider.size() >= 120) {
                 break;
             }
-            if (!actor::bStatic(light)) {
-                consider(light, 255);
-            }
+            consider(light, 255);
         }
         std::sort(lightConsider.begin(), lightConsider.end(), [](UObject* a, UObject* b) {
             return actor::LightingTag(a) > actor::LightingTag(b);
         });
-        std::vector<UObject*> accepted;
+        std::vector<UObject*>& accepted = scratchAcceptedLights;
+        accepted.clear();
         int32_t numVisible = 0;
         int32_t numStaticVisible = 0;
         int32_t threshold = -1;
@@ -3015,6 +3060,7 @@ namespace dx {
     void SceneRenderer::collectLights(const std::vector<UObject*>& actors)
     {
         lights.clear();
+        nonStaticLights.clear();
         lightPrepared.clear();
         lightColors.clear();
         lightIndex.clear();
@@ -3022,6 +3068,9 @@ namespace dx {
             if (isLightSource(actor)) {
                 lightIndex[actor] = lights.size();
                 lights.push_back(actor);
+                if (!actor::bStatic(actor)) {
+                    nonStaticLights.push_back(actor);
+                }
                 lightPrepared.push_back(prepareLight(actor, actor::Location(actor)));
                 lightColors.push_back(lightColor(actor, static_cast<float>(time)));
             }
@@ -3615,6 +3664,7 @@ namespace dx {
             device->draw(vertices, Primitive::Triangles);
             device->setBlend(BlendMode::Modulated);
             device->setFlags(shaderFlags);
+            device->bindTexture(device->whiteTexture());
             device->setTint(0.5f, 0.5f, 0.5f, 1);
             device->draw(vertices, Primitive::Triangles);
             device->setTint(1, 1, 1, 1);
@@ -3690,7 +3740,6 @@ namespace dx {
             }
         }
         bool canCacheStatic = !hasBlend
-            && !(doLod && vertexSubset < modelVerts && mesh->frameVerts > 160)
             && (actor::AnimRate(animSource) == 0.0f);
 
         // Fast-path for repeated same-frame static proxy draws (e.g. 30-80 segments of one LaserProxy/ParticleProxy):
@@ -3854,8 +3903,8 @@ namespace dx {
             }
         }
 #ifdef DX_VITA_GXM
-        else if ((!dx::gxm::inOffscreenScene() || mesh->frameVerts <= 64) && (!doLod || vertexSubset >= modelVerts)) {
-            // Animated first-person weapon overlay or small animated mesh/proxy: pose in local space and stream
+        else if (!dx::gxm::inOffscreenScene() || (actor != lightActor && mesh->frameVerts <= 256) || mesh->frameVerts <= 64) {
+            // Animated first-person weapon overlay or animated NPC weapon/small mesh: pose in local space and stream
             // to GPU vitaMeshVert so world transform, 4-light shading, and envmap run in SGX543 hardware.
             std::vector<Vector>& pose = scratchPose;
             std::vector<Vector>& normals = scratchNormals;
@@ -3969,19 +4018,31 @@ namespace dx {
         u.params[1] = clampedGlow;
         int32_t lc = 0;
         if (!unlitActor && renderMode != RenderMode::Unlit) {
-            // Resolve cached actor lights (bypass cache when any dynamic light like the flashlight is active, or for player weapon)
+            // Resolve cached actor lights (always live for 1st-person player weapon; short refresh cadence near dynamic lights + O(1) live refresh)
             MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, lightActor }];
             Vector lightPos = actor::Location(lightActor);
             UObject* playerActor = World::current ? World::current->player() : nullptr;
             bool isPlayer = (lightActor == playerActor);
-            uint64_t maxLightAge = isPlayer ? 3 : 10;
-            float maxMoveSq = isPlayer ? (16.0f * 16.0f) : (48.0f * 48.0f);
-            bool lightCacheOk = !nearDynamicLight(lightPos) && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < maxMoveSq;
+            bool nearDyn = nearDynamicLight(lightPos);
+            uint64_t maxLightAge = nearDyn ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+            float maxMoveSq = 48.0f * 48.0f;
+            bool lightCacheOk = !isPlayer && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < maxMoveSq;
             if (lightCacheOk) {
-                for (UObject* l : cache.lights.actors) {
-                    if (!l || l->destroyed || !actor::bStatic(l)) {
+                for (size_t li = 0; li < cache.lights.actors.size(); li++) {
+                    UObject* l = cache.lights.actors[li];
+                    if (!l || l->destroyed || actor::LightType(l) == 0 || actor::LightBrightness(l) == 0) {
                         lightCacheOk = false;
                         break;
+                    }
+                    if (!actor::bStatic(l) || actor::bDynamicLight(l)) {
+                        auto lit = lightIndex.find(l);
+                        if (lit != lightIndex.end()) {
+                            cache.lights.prepared[li] = lightPrepared[lit->second];
+                            cache.lights.colors[li] = lightColors[lit->second];
+                        } else {
+                            lightCacheOk = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -4166,7 +4227,9 @@ namespace dx {
         ULodMesh* lodMesh = cast<ULodMesh>(mesh);
         UObject* weapon = (lodMesh && !lodMesh->specialFaces.empty() && actor->isA(namePawn)) ? pawn::Weapon(actor) : nullptr;
         bool needWorld = weapon && weapon->data && !weapon->destroyed;
-        std::vector<Vector> world;
+        static std::vector<Vector> weaponAttachWorld;
+        weaponAttachWorld.clear();
+        std::vector<Vector>& world = weaponAttachWorld;
         drawMeshWith(actor, actor, mesh, animSource, transform, view, needWorld ? &world : nullptr);
 
         if (!needWorld) {
@@ -4257,15 +4320,31 @@ namespace dx {
             }
         }
 #ifdef __vita__
-        if (!worldOut && drawMeshGpuStatic(actor, lightActor, mesh, animSource, transform, view, animState, doLod, vertexSubset, lodMesh ? static_cast<int32_t>(lodMesh->modelVerts) : mesh->frameVerts)) {
-            return;
+        {
+            uint64_t tg0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
+            if (!worldOut && drawMeshGpuStatic(actor, lightActor, mesh, animSource, transform, view, animState, doLod, vertexSubset, lodMesh ? static_cast<int32_t>(lodMesh->modelVerts) : mesh->frameVerts)) {
+                if (tg0) {
+                    vitaProf.drawGpuStaticMs += static_cast<double>(sceKernelGetSystemTimeWide() - tg0) * 0.001;
+                }
+                return;
+            }
         }
+        uint64_t tmw0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
+        struct ScopedMeshWithTimer {
+            uint64_t t0;
+            ~ScopedMeshWithTimer()
+            {
+                if (t0) {
+                    vitaProf.drawMeshWithMs += static_cast<double>(sceKernelGetSystemTimeWide() - t0) * 0.001;
+                }
+            }
+        } scopedMeshWithTimer { tmw0 };
         if (sameGeometry) {
             if ((cache.lodTarget < 0.0f) != (targetSubset < 0.0f)
                 || (targetSubset >= 0.0f && std::abs(cache.lodTarget - targetSubset) > std::max(12.0f, targetSubset * 0.2f))) {
                 sameGeometry = false;
             }
-            if (sameGeometry && cache.worldNormals.size() != cache.world.size()) {
+            if (sameGeometry && !cache.gpuLocal && cache.worldNormals.size() != cache.world.size()) {
                 bool isGameplay = levelData.model && levelData.model->nodes.size() > 200;
                 bool wantFlat = isGameplay && !actor::bUnlit(actor) && (transform.origin - view.location).sizeSquared() > 500.0f * 500.0f;
                 if (!wantFlat || cache.hasEnv) {
@@ -4404,7 +4483,7 @@ namespace dx {
 #ifdef __vita__
         bool envCacheOk = !cache.hasEnv || (view.location - cache.eye).sizeSquared() < 64.0f || (sceneFrame - cache.cachedFrame < 4);
         uint64_t maxCacheAge = cache.staticHits >= 2 ? 300 : 30;
-        if (sameGeometry && (cache.cachedFrame == sceneFrame || (cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < maxCacheAge)))) {
+        if (sameGeometry && (cache.cachedFrame == sceneFrame || (cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < (nearDynamicLight(actor::Location(actor)) ? 4u : maxCacheAge))))) {
             vitaProf.meshFastHits++;
             if (cache.cachedFrame != sceneFrame && cache.cacheable && !cache.hasEnv) {
                 if (cache.staticHits < 2) {
@@ -4441,6 +4520,12 @@ namespace dx {
                         } else {
                             gpuMeshDraws.push_back({ g.staticVao, g.staticCount, nullptr, g.flags, g.texture, g.key, u });
                         }
+                    } else if (g.dynVerts && g.dynFrame == sceneFrame && g.dynCount > 0) {
+                        if (g.translucent) {
+                            queueTranslucentGpuMesh(g.flags, g.texture, 0, g.dynCount, u, g.dynVerts);
+                        } else {
+                            gpuMeshDraws.push_back({ 0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u });
+                        }
                     } else if (!g.vertices.empty()) {
                         size_t bytes = g.vertices.size() * sizeof(GLVertex);
                         GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
@@ -4464,12 +4549,25 @@ namespace dx {
         vitaProf.meshMisses++;
         {
             Vector lightPos = actor::Location(lightActor);
-            bool lightCacheOk = !nearDynamicLight(lightPos) && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < 10) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
+            bool nearDyn = nearDynamicLight(lightPos);
+            uint64_t maxLightAge = nearDyn ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+            bool lightCacheOk = cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
             if (lightCacheOk) {
-                for (UObject* l : cache.lights.actors) {
-                    if (!l || l->destroyed) {
+                for (size_t li = 0; li < cache.lights.actors.size(); li++) {
+                    UObject* l = cache.lights.actors[li];
+                    if (!l || l->destroyed || actor::LightType(l) == 0 || actor::LightBrightness(l) == 0) {
                         lightCacheOk = false;
                         break;
+                    }
+                    if (!actor::bStatic(l) || actor::bDynamicLight(l)) {
+                        auto lit = lightIndex.find(l);
+                        if (lit != lightIndex.end()) {
+                            cache.lights.prepared[li] = lightPrepared[lit->second];
+                            cache.lights.colors[li] = lightColors[lit->second];
+                        } else {
+                            lightCacheOk = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -4545,6 +4643,12 @@ namespace dx {
                             queueTranslucentGpuMesh(g.flags, g.texture, g.staticVao, g.staticCount, u, nullptr);
                         } else {
                             gpuMeshDraws.push_back({ g.staticVao, g.staticCount, nullptr, g.flags, g.texture, g.key, u });
+                        }
+                    } else if (g.dynVerts && g.dynFrame == sceneFrame && g.dynCount > 0) {
+                        if (g.translucent) {
+                            queueTranslucentGpuMesh(g.flags, g.texture, 0, g.dynCount, u, g.dynVerts);
+                        } else {
+                            gpuMeshDraws.push_back({ 0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u });
                         }
                     } else if (!g.vertices.empty()) {
                         size_t bytes = g.vertices.size() * sizeof(GLVertex);
@@ -4781,7 +4885,8 @@ namespace dx {
         };
         float us[4] = { 0, 1, 1, 0 };
         float vs[4] = { 0, 0, 1, 1 };
-        std::vector<GLVertex> vertices;
+        static std::vector<GLVertex> vertices;
+        vertices.clear();
         const int order[6] = { 0, 1, 2, 0, 2, 3 };
         for (int index : order) {
             GLVertex vertex;
@@ -5230,12 +5335,28 @@ namespace dx {
             break;
         case DT_Brush:
             if (actor->isA(nameMover)) {
+#ifdef __vita__
+                uint64_t tb0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
                 drawBrush(actor, view);
+                if (tb0) {
+                    vitaProf.drawBrushMs += static_cast<double>(sceKernelGetSystemTimeWide() - tb0) * 0.001;
+                }
+#else
+                drawBrush(actor, view);
+#endif
             }
             break;
         default:
             if (drawnAsSprite(actor::DrawType(actor))) {
+#ifdef __vita__
+                uint64_t ts0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
                 drawSprite(actor, view);
+                if (ts0) {
+                    vitaProf.drawSpriteMs += static_cast<double>(sceKernelGetSystemTimeWide() - ts0) * 0.001;
+                }
+#else
+                drawSprite(actor, view);
+#endif
             }
             break;
         }
@@ -5709,6 +5830,27 @@ namespace dx {
                         out.push_back(vertex);
                     }
                 }
+                for (size_t gi = 0; gi < usedGroups; gi++) {
+                    EmittedGroup& g = cache.groups[gi];
+                    g.dynVerts = nullptr;
+                    g.dynCount = 0;
+                    g.dynFrame = 0;
+                    if (!g.vertices.empty()) {
+                        size_t bytes = g.vertices.size() * sizeof(GLVertex);
+                        GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                        if (gpuMem) {
+                            std::memcpy(gpuMem, g.vertices.data(), bytes);
+                            g.dynVerts = gpuMem;
+                            g.dynCount = static_cast<int32_t>(g.vertices.size());
+                            g.dynFrame = job.sceneFrame;
+                        }
+                    }
+                }
+                for (size_t gi = usedGroups; gi < cache.groups.size(); gi++) {
+                    cache.groups[gi].dynVerts = nullptr;
+                    cache.groups[gi].dynCount = 0;
+                    cache.groups[gi].dynFrame = 0;
+                }
                 cache.gpuLocal = true;
                 cache.gpuUniforms = job.gpuUniforms;
                 cache.cacheable = job.cacheable;
@@ -6006,10 +6148,8 @@ namespace dx {
                 }
                 UObject* weap = (lodMesh && !lodMesh->specialFaces.empty() && actor->isA(namePawn)) ? pawn::Weapon(actor) : nullptr;
                 bool needWorld = weap && weap->data && !weap->destroyed;
-                int32_t mVerts = lodMesh ? static_cast<int32_t>(lodMesh->modelVerts) : mesh->frameVerts;
                 bool staticPose = (actor::AnimRate(animSource) == 0.0f || mesh->frameVerts <= 64);
-                if (staticPose && !needWorld && !hasBlends && (!view.fog || volumetrics.empty())
-                    && (!doLod || vertexSubset >= mVerts || mesh->frameVerts <= 160)) {
+                if (staticPose && !needWorld && !hasBlends && (!view.fog || volumetrics.empty())) {
                     continue;
                 }
             }
@@ -6021,7 +6161,7 @@ namespace dx {
             }
             bool envCacheOk = !cache.hasEnv || (view.location - cache.eye).sizeSquared() < 64.0f || (sceneFrame - cache.cachedFrame < 4);
             uint64_t maxCacheAge = cache.staticHits >= 2 ? 300 : 30;
-            if (sameGeometry && cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < maxCacheAge)) {
+            if (sameGeometry && cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < (nearDynamicLight(actor::Location(actor)) ? 4u : maxCacheAge))) {
                 continue;
             }
             if (std::find(usedDrawCaches.begin(), usedDrawCaches.end(), &cache) != usedDrawCaches.end()) {
@@ -6038,14 +6178,27 @@ namespace dx {
             usedDrawCaches.push_back(&cache);
             releaseMeshCacheVbos(cache);
 
-            // Resolve cached actor lights on Core 1 (only bypass when a dynamic light is actually near this actor)
+            // Resolve cached actor lights on Core 1 (short refresh cadence near dynamic lights + O(1) live refresh of cached dynamic lights)
             Vector lightPos = actor::Location(actor);
-            bool lightCacheOk = !nearDynamicLight(lightPos) && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < 10) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
+            bool nearDyn = nearDynamicLight(lightPos);
+            uint64_t maxLightAge = nearDyn ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+            bool lightCacheOk = cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
             if (lightCacheOk) {
-                for (UObject* l : cache.lights.actors) {
-                    if (!l || l->destroyed) {
+                for (size_t li = 0; li < cache.lights.actors.size(); li++) {
+                    UObject* l = cache.lights.actors[li];
+                    if (!l || l->destroyed || actor::LightType(l) == 0 || actor::LightBrightness(l) == 0) {
                         lightCacheOk = false;
                         break;
+                    }
+                    if (!actor::bStatic(l) || actor::bDynamicLight(l)) {
+                        auto lit = lightIndex.find(l);
+                        if (lit != lightIndex.end()) {
+                            cache.lights.prepared[li] = lightPrepared[lit->second];
+                            cache.lights.colors[li] = lightColors[lit->second];
+                        } else {
+                            lightCacheOk = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -6509,33 +6662,25 @@ namespace dx {
                 if (ownerZone != 0 && !(view.zoneMask & (1ull << (ownerZone & 63)))) {
                     continue;
                 }
+                if (!closeFx && !sphereReachesVisible(view, ownerLoc, isLaser ? 640.0f : 256.0f)) {
+                    continue;
+                }
                 int emittedParticles = 0;
                 const int maxParticles = isLaser ? 64 : (closeFx ? 24 : 14);
-                if (isLaser) {
-                    setActorOrder(actor, view);
-                }
+                setActorOrder(actor, view);
                 bool iterated = iteratorHook(actor, [&](UObject* item) {
                     if (emittedParticles >= maxParticles) {
                         return;
                     }
                     if (!closeFx && !isLaser) {
-                        uint8_t itemZone = actorZone(item);
-                        if (itemZone != 0 && !(view.zoneMask & (1ull << (itemZone & 63)))) {
-                            return;
-                        }
-                        float radius = actorRadius(item);
-                        if (!inFrustum(view, actor::Location(item), radius) || !sphereReachesVisible(view, actor::Location(item), radius)) {
+                        if (!inFrustum(view, actor::Location(item), actorRadius(item))) {
                             return;
                         }
                     }
                     if (levelData.levelInfo) {
                         actor::LastRenderTime(item) = levelinfo::TimeSeconds(levelData.levelInfo);
                     }
-                    if (isLaser) {
-                        currentDistance = (actor::Location(item) - view.location).sizeSquared();
-                    } else {
-                        setActorOrder(item, view);
-                    }
+                    currentDistance = (actor::Location(item) - view.location).sizeSquared();
                     drawActor(item, view);
                     emittedParticles++;
                 });
@@ -6701,9 +6846,17 @@ namespace dx {
 #endif
         device->setOcclusionSource(OcclusionSource::World);
         flushBatches(brushBatches);
+#ifdef __vita__
+        uint64_t td0 = profActors ? sceKernelGetSystemTimeWide() : 0;
+#endif
         for (UObject* actor : decals) {
             drawDecal(actor, view);
         }
+#ifdef __vita__
+        if (td0) {
+            vitaProf.drawDecalMs += static_cast<double>(sceKernelGetSystemTimeWide() - td0) * 0.001;
+        }
+#endif
         device->setOcclusionSource(OcclusionSource::Mesh);
         flushMeshBatches();
 #ifdef __vita__
@@ -7266,6 +7419,7 @@ namespace dx {
             } else {
                 // Prune any destroyed lights in O(|lights|) instead of rescanning all 2500 actors when compact() shrinks actors
                 size_t write = 0;
+                nonStaticLights.clear();
                 for (size_t i = 0; i < lights.size(); i++) {
                     UObject* l = lights[i];
                     if (l && !l->destroyed) {
@@ -7277,6 +7431,9 @@ namespace dx {
                         }
                         // Keep moving/dynamic lights (e.g. player flashlight AugLight) live every frame!
                         if (l->data && (!actor::bStatic(l) || actor::bDynamicLight(l))) {
+                            if (!actor::bStatic(l)) {
+                                nonStaticLights.push_back(l);
+                            }
                             lightPrepared[write] = prepareLight(l, actor::Location(l));
                             lightColors[write] = lightColor(l, static_cast<float>(time));
                         }
@@ -7296,6 +7453,9 @@ namespace dx {
                     if (isLightSource(actor) && lightIndex.find(actor) == lightIndex.end()) {
                         lightIndex[actor] = lights.size();
                         lights.push_back(actor);
+                        if (!actor::bStatic(actor)) {
+                            nonStaticLights.push_back(actor);
+                        }
                         lightPrepared.push_back(prepareLight(actor, actor::Location(actor)));
                         lightColors.push_back(lightColor(actor, static_cast<float>(time)));
                     }
@@ -7494,12 +7654,13 @@ namespace dx {
             vitaProf.frames++;
             if (vitaProf.frames >= 60) {
                 double inv = 1.0 / static_cast<double>(vitaProf.frames);
-                vitaRenderLog("[SceneRenderer] avg(60f): lights=%.1fms vis=%.1fms sky=%.1fms world=%.1fms(g=%.1f) actors=%.1fms trans=%.1fms(s=%d i=%d fog=%.1f) (cull=%.1f setup=%.1f work=%.1f draw=%.1f flush=%.1f n=%d hit=%d miss=%d)\n",
-                    vitaProf.lightsMs * inv, vitaProf.visMs * inv, vitaProf.skyMs * inv,
+                vitaRenderLog("[SceneRenderer] avg(60f): lights=%.1fms vis=%.1fms sky=%.1fms(a=%d) world=%.1fms(g=%.1f) actors=%.1fms trans=%.1fms(s=%d i=%d fog=%.1f) (cull=%.1f setup=%.1f work=%.1f draw=%.1f[gpuS=%.1f mw=%.1f br=%.1f sp=%.1f] flush=%.1f[dec=%.1f] n=%d hit=%d miss=%d)\n",
+                    vitaProf.lightsMs * inv, vitaProf.visMs * inv, vitaProf.skyMs * inv, vitaProf.skyActorsCount / vitaProf.frames,
                     vitaProf.worldMs * inv, vitaProf.worldGatherMs * inv, vitaProf.actorsMs * inv, vitaProf.transMs * inv,
                     vitaProf.transSurfs / vitaProf.frames, vitaProf.transItems / vitaProf.frames, vitaProf.fogMs * inv,
                     vitaProf.actorCullMs * inv, vitaProf.preposeSetupMs * inv, vitaProf.preposeWorkMs * inv,
-                    vitaProf.actorDrawMs * inv, vitaProf.actorFlushMs * inv,
+                    vitaProf.actorDrawMs * inv, vitaProf.drawGpuStaticMs * inv, vitaProf.drawMeshWithMs * inv, vitaProf.drawBrushMs * inv, vitaProf.drawSpriteMs * inv,
+                    vitaProf.actorFlushMs * inv, vitaProf.drawDecalMs * inv,
                     vitaProf.actorDrawn / vitaProf.frames, vitaProf.meshFastHits / vitaProf.frames, vitaProf.meshMisses / vitaProf.frames);
                 vitaProf = {};
             }

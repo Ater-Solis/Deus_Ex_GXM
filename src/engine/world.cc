@@ -56,6 +56,8 @@ namespace dx {
             int frames = 0;
             VitaClassTime nonPawnTop[32] = {};
             int nonPawnTopCount = 0;
+            VitaClassTime pawnStateTop[16] = {};
+            int pawnStateTopCount = 0;
         };
         void vitaWorldLog(const char* text, int len)
         {
@@ -1397,11 +1399,30 @@ namespace dx {
                     vitaTickProf.pawnTickMs += std::chrono::duration<double, std::milli>(tpTickEnd - tp0).count();
                 }
 #endif
+#ifdef __vita__
+                const char* stName = (profPawn && a->stateFrame && a->stateFrame->state) ? a->stateFrame->state->name.c_str() : nullptr;
+#endif
                 latent::poll(a, deltaSeconds);
                 vm::runStateCode(a);
 #ifdef __vita__
                 if (profPawn) {
-                    vitaTickProf.pawnStateMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpTickEnd).count();
+                    double stMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpTickEnd).count();
+                    vitaTickProf.pawnStateMs += stMs;
+                    if (stMs > 0.05) {
+                        const char* sname = stName ? stName : ((a->stateFrame && a->stateFrame->state) ? a->stateFrame->state->name.c_str() : "none");
+                        bool found = false;
+                        for (int k = 0; k < vitaTickProf.pawnStateTopCount; k++) {
+                            if (vitaTickProf.pawnStateTop[k].name == sname) {
+                                vitaTickProf.pawnStateTop[k].ms += stMs;
+                                vitaTickProf.pawnStateTop[k].count++;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found && vitaTickProf.pawnStateTopCount < 16) {
+                            vitaTickProf.pawnStateTop[vitaTickProf.pawnStateTopCount++] = { sname, stMs, 1 };
+                        }
+                    }
                 }
 #endif
             }
@@ -1811,8 +1832,10 @@ namespace dx {
                     uint64_t tActUs = sceKernelGetProcessTimeWide() - tAct0;
                     if (tActUs > 80000ULL) {
                         char sbuf[192];
-                        int sn = std::snprintf(sbuf, sizeof(sbuf), "[TICK_SPIKE] actor=%s cls=%s ms=%.1f\n",
-                            a->name.c_str(), a->cls ? a->cls->name.c_str() : "?", static_cast<double>(tActUs) * 0.001);
+                        int sn = std::snprintf(sbuf, sizeof(sbuf), "[TICK_SPIKE] actor=%s cls=%s state=%s ms=%.1f\n",
+                            a->name.c_str(), a->cls ? a->cls->name.c_str() : "?",
+                            (a->stateFrame && a->stateFrame->state) ? a->stateFrame->state->name.c_str() : "none",
+                            static_cast<double>(tActUs) * 0.001);
                         vitaWorldLog(sbuf, std::min<int>(sn, static_cast<int>(sizeof(sbuf) - 1)));
                     }
                     if (tActUs > 20ULL && a->cls && !(getVitaClassFlags(a->cls) & VCF_ScriptedPawn)) {
@@ -1876,6 +1899,16 @@ namespace dx {
                     vitaTickProf.syncMs * inv, vitaTickProf.distMs * inv, vitaTickProf.actorsMs * inv, vitaTickProf.aiMs * inv,
                     vitaTickProf.pawnCount / vitaTickProf.frames,
                     vitaTickProf.pawnTickMs * inv * 8.0, vitaTickProf.pawnStateMs * inv * 8.0, vitaTickProf.pawnPhysMs * inv * 8.0, vitaTickProf.pawnSenseMs * inv * 8.0);
+                if (n > 0 && vitaTickProf.pawnStateTopCount > 0) {
+                    std::sort(vitaTickProf.pawnStateTop, vitaTickProf.pawnStateTop + vitaTickProf.pawnStateTopCount,
+                        [](const VitaClassTime& a, const VitaClassTime& b) { return a.ms > b.ms; });
+                    int lim = std::min(vitaTickProf.pawnStateTopCount, 3);
+                    n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " | st:");
+                    for (int k = 0; k < lim && n < static_cast<int>(sizeof(buf)) - 48; k++) {
+                        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %s=%.1f",
+                            vitaTickProf.pawnStateTop[k].name, vitaTickProf.pawnStateTop[k].ms * inv * 8.0);
+                    }
+                }
                 if (n > 0 && vitaTickProf.nonPawnTopCount > 0) {
                     int lim = std::min(vitaTickProf.nonPawnTopCount, 4);
                     n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " | top:");

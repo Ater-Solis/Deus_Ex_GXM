@@ -161,6 +161,7 @@ namespace dx {
         };
         VitaVisCache vitaVisCache;
         VitaVisCache portalVisCache[4];
+        VitaVisCache skyVisCache;
         int portalVisNext = 0;
 #endif
 
@@ -255,6 +256,9 @@ namespace dx {
 #ifdef DX_VITA_GXM
             float gpuParam2 = 0.0f;
             float gpuParam3 = 0.0f;
+            const GLVertex* dynVerts = nullptr;
+            int32_t dynCount = 0;
+            uint64_t dynFrame = 0;
 #endif
 #endif
         };
@@ -479,7 +483,9 @@ namespace dx {
         std::vector<Vector> scratchFogLit;
         double coronaTime = -1;
         std::unordered_map<UObject*, size_t> lightIndex;
+        std::vector<UObject*> nonStaticLights;
         std::vector<UObject*> lightConsider;
+        std::vector<UObject*> scratchAcceptedLights;
         int32_t considerTag = 0;
         int32_t lightDelta = 0;
         int32_t lightFrameCount = 0;
