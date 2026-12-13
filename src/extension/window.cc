@@ -187,13 +187,22 @@ namespace dx::extension {
         }
 #ifdef __vita__
         // On PS Vita (960x544), 1.0x is too small on the 5" screen.
-        // Fit full-screen 480p menus/inventory/conversations at 544/480 (~1.133x) so nothing clips,
-        // and scale the in-game HUD & subtitles to 1.25x for comfortable readability.
+        // Fit full-screen 640x480 screens (Inventory/Persona/Menus/Computers) at 544/480 (~1.133x)
+        // so nothing clips, and scale HUD, dialogue boxes, subtitles, and letters/datacubes to 1.28x.
         State& s = state();
         if (s.root && !s.root->destroyed && s.root->isCursorVisible()) {
-            return std::max(fittedHeight() / 480.0f, 1.0f);
+            UWindow* modal = s.root->topModal();
+            if (modal && modal != s.root) {
+                static const Name nameMenuWin("MenuUIMenuWindow");
+                static const Name nameScreenWin("MenuUIScreenWindow");
+                static const Name namePersonaWin("PersonaScreenBaseWindow");
+                static const Name nameNetTerm("NetworkTerminal");
+                if (modal->isA(nameMenuWin) || modal->isA(nameScreenWin) || modal->isA(namePersonaWin) || modal->isA(nameNetTerm)) {
+                    return std::max(fittedHeight() / 480.0f, 1.0f);
+                }
+            }
         }
-        return 1.25f;
+        return 1.28f;
 #else
         return std::max(std::floor(fittedHeight() / 600.0f), 1.0f);
 #endif

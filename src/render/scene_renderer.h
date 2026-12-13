@@ -227,7 +227,7 @@ namespace dx {
             bool gpuMesh = false;
             uint32_t staticVao = 0;
             int32_t staticCount = 0;
-            const GLVertex* dynVerts = nullptr;
+            const GpuMeshVertex* dynVerts = nullptr;
             GpuMeshUniforms meshUniforms {};
 #endif
         };
@@ -256,7 +256,8 @@ namespace dx {
 #ifdef DX_VITA_GXM
             float gpuParam2 = 0.0f;
             float gpuParam3 = 0.0f;
-            const GLVertex* dynVerts = nullptr;
+            std::vector<GpuMeshVertex> gpuVertices;
+            const GpuMeshVertex* dynVerts = nullptr;
             int32_t dynCount = 0;
             uint64_t dynFrame = 0;
 #endif
@@ -436,7 +437,7 @@ namespace dx {
         void applyView(const View& view);
         void drawActor(UObject* actor, const View& view);
         void drawMesh(UObject* actor, const View& view);
-        void drawMeshWith(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, std::vector<Vector>* worldOut);
+        void drawMeshWith(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, Vector* specialCornersOut, bool* hasSpecialCornersOut = nullptr);
         void drawSprite(UObject* actor, const View& view);
         void drawBrush(UObject* actor, const View& view);
         void drawMoverSurfaces(UObject* actor, UModel* brush);
@@ -546,7 +547,17 @@ namespace dx {
         std::unordered_map<UMesh*, std::vector<MeshTriangle>> triangleCache;
         std::unordered_map<std::pair<UObject*, UMesh*>, MeshPoseCaches, PoseCacheKeyHash> poseCaches;
         std::unordered_map<std::tuple<UObject*, UMesh*, UObject*>, MeshDrawCache, MeshDrawKeyHash> meshDrawCaches;
+        struct DecalMeshCache {
+            size_t pieceCount = 0;
+            Vector firstPt {};
+            Vector lastPt {};
+            float drawScale = 0.0f;
+            uint32_t texId = 0;
+            uint64_t lastFrame = 0;
+            std::vector<GLVertex> verts;
+        };
         std::unordered_map<UObject*, BrushDrawCache> brushDrawCaches;
+        std::unordered_map<UObject*, DecalMeshCache> decalCaches;
         std::vector<MirrorSurface> moverMirrors;
         std::unordered_map<UObject*, OcclusionState> occlusion;
         std::vector<UObject*> scratchCandidates;
@@ -601,7 +612,7 @@ namespace dx {
         struct GpuMeshDraw {
             uint32_t vao = 0;
             int32_t count = 0;
-            const GLVertex* dynVerts = nullptr;
+            const GpuMeshVertex* dynVerts = nullptr;
             uint32_t flags = 0;
             uint32_t texture = 0;
             uint32_t uniformIdx = 0;
@@ -612,7 +623,7 @@ namespace dx {
         std::vector<GpuMeshUniforms> gpuMeshUniformPool;
         std::vector<UObject*> scratchIterActors;
         std::unordered_map<UMesh*, uint32_t> meshMaskedSlotCache;
-        inline void pushGpuMeshDraw(uint32_t vao, int32_t count, const GLVertex* dynVerts, uint32_t flags, uint32_t texture, uint64_t key, const GpuMeshUniforms& u)
+        inline void pushGpuMeshDraw(uint32_t vao, int32_t count, const GpuMeshVertex* dynVerts, uint32_t flags, uint32_t texture, uint64_t key, const GpuMeshUniforms& u)
         {
             uint32_t idx = static_cast<uint32_t>(gpuMeshUniformPool.size());
             gpuMeshUniformPool.push_back(u);
@@ -627,8 +638,8 @@ namespace dx {
         uint8_t cachedSkyZone = 0;
         uint64_t cachedSkyFrame = 0;
         std::vector<UObject*> cachedSkyActors;
-        void queueTranslucentGpuMesh(uint32_t flags, uint32_t texture, uint32_t vao, int32_t count, const GpuMeshUniforms& uniforms, const GLVertex* dynVerts = nullptr);
-        bool drawMeshGpuStatic(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, const MeshAnimState& animState, bool doLod, int32_t vertexSubset, int32_t modelVerts);
+        void queueTranslucentGpuMesh(uint32_t flags, uint32_t texture, uint32_t vao, int32_t count, const GpuMeshUniforms& uniforms, const GpuMeshVertex* dynVerts = nullptr);
+        bool drawMeshGpuStatic(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, const MeshAnimState& animState, bool doLod, int32_t vertexSubset, int32_t modelVerts, MeshDrawCache* existingCache = nullptr);
 #endif
         std::vector<TranslucentItem> translucentItems;
         size_t translucentCount = 0;

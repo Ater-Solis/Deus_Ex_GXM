@@ -612,7 +612,7 @@ namespace dx::extension {
         BlendStyle style = textStyle();
         if (glyph.texture && glyph.width > 0 && glyph.height > 0) {
 #ifdef __vita__
-            if (gc::bTextTranslucent(this) && static_cast<int>(color.r) * 3 + static_cast<int>(color.g) * 6 + static_cast<int>(color.b) >= 600) {
+            if (static_cast<int>(color.r) * 3 + static_cast<int>(color.g) * 6 + static_cast<int>(color.b) >= 600) {
                 drawTile(glyph.texture, std::trunc(x + 0.1f) + 1.0f, std::trunc(y + 0.1f) + 1.0f, glyph.width, glyph.height, glyph.u, glyph.v, glyph.width, glyph.height, Color{ 0, 0, 0, 255 }, BlendStyle::Masked, false);
             }
 #endif
@@ -706,7 +706,7 @@ namespace dx::extension {
                             x += destWidth - lineWidth;
                         }
 #ifdef __vita__
-                        bool drawShadow = gc::bTextTranslucent(this) && (static_cast<int>(context.textColor.r) * 3 + static_cast<int>(context.textColor.g) * 6 + static_cast<int>(context.textColor.b)) >= 600;
+                        bool drawShadow = (static_cast<int>(context.textColor.r) * 3 + static_cast<int>(context.textColor.g) * 6 + static_cast<int>(context.textColor.b)) >= 600;
 #endif
                         for (size_t i = 0; i < count; i++) {
                             const Glyph& g = glyphs[i];
@@ -831,7 +831,7 @@ namespace dx::extension {
                                 const Color& col = state.useColor ? state.color : context.textColor;
                                 LinearColor lc = state.useColor ? toLinear(state.color) : baseLinear;
 #ifdef __vita__
-                                if (gc::bTextTranslucent(this) && static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
+                                if (static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
                                     canvas->drawTileShadowed(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, lc, style, scale);
                                 } else {
                                     canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, lc, style, false);
@@ -844,7 +844,7 @@ namespace dx::extension {
                         } else {
                             const Color& col = state.useColor ? state.color : context.textColor;
 #ifdef __vita__
-                            if (gc::bTextTranslucent(this) && static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
+                            if (static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
                                 drawTile(g.texture, std::trunc(x + 0.1f) + 1.0f, std::trunc(y + 0.1f) + 1.0f, g.width, g.height, g.u, g.v, g.width, g.height, Color{ 0, 0, 0, 255 }, BlendStyle::Masked, false);
                             }
 #endif

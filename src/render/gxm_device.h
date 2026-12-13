@@ -55,6 +55,9 @@ namespace dx {
         void setDynamicLights(const std::vector<DynamicLight>& lights) override;
         void setMeshUniforms(const GpuMeshUniforms& uniforms) override;
         void drawGpuVertices(const GLVertex* gpuVerts, int32_t count) override;
+        uint32_t createStaticGpuMesh(const std::vector<GpuMeshVertex>& vertices) override;
+        void drawGpuMeshVertices(const GpuMeshVertex* gpuVerts, int32_t count) override;
+        void drawStaticGpuMesh(uint32_t geometry, int32_t count) override;
         void bindTexture(uint32_t texture) override;
         void bindLightmap(uint32_t texture) override;
 

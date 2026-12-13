@@ -70,6 +70,7 @@ namespace dx {
         uint32_t whiteTextureId = 0;
         double time = 0;
         uint64_t frame = 0;
+        uint64_t lastSyncProcFrame = 0;
         float constantRate = 0;
     };
 }

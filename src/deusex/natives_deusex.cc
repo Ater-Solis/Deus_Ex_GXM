@@ -1200,15 +1200,23 @@ namespace dx {
             float agitationDecay = sustainDecay(scriptedpawn::AgitationTimer(pawn), scriptedpawn::AgitationDecayRate(pawn));
             if (scriptedpawn::bAlliancesChanged(pawn) && agitationDecay > 0) {
                 scriptedpawn::bAlliancesChanged(pawn) = 0;
-                static const Name nameAlliancesEx("AlliancesEx");
-                UProperty* property = pawn->cls->findProperty(nameAlliancesEx);
-                if (property && property->structType) {
-                    static const Name nameAllianceName("AllianceName");
-                    static const Name nameAgitationLevel("AgitationLevel");
-                    static const Name namePermanent("bPermanent");
-                    UProperty* nameProperty = property->structType->findProperty(nameAllianceName);
-                    UProperty* agitationProperty = property->structType->findProperty(nameAgitationLevel);
-                    UProperty* permanentProperty = property->structType->findProperty(namePermanent);
+                static UProperty* property = nullptr;
+                static UProperty* nameProperty = nullptr;
+                static UProperty* agitationProperty = nullptr;
+                static UProperty* permanentProperty = nullptr;
+                if (!property) {
+                    static const Name nameAlliancesEx("AlliancesEx");
+                    property = pawn->cls->findProperty(nameAlliancesEx);
+                    if (property && property->structType) {
+                        static const Name nameAllianceName("AllianceName");
+                        static const Name nameAgitationLevel("AgitationLevel");
+                        static const Name namePermanent("bPermanent");
+                        nameProperty = property->structType->findProperty(nameAllianceName);
+                        agitationProperty = property->structType->findProperty(nameAgitationLevel);
+                        permanentProperty = property->structType->findProperty(namePermanent);
+                    }
+                }
+                if (property && nameProperty && agitationProperty && permanentProperty) {
                     for (int32_t i = 0; i < property->arrayDim; i++) {
                         uint8_t* entry = pawn->data + property->offset + static_cast<size_t>(i) * property->elementSize();
                         float& agitation = *reinterpret_cast<float*>(entry + agitationProperty->offset);

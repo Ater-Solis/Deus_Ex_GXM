@@ -463,30 +463,60 @@ namespace dx::gxm {
 
             SceGxmVertexAttribute attrs[6] {};
             unsigned int attrCount = 0;
-            auto addAttr = [&](const char* name, unsigned short offset, unsigned char count) {
-                const SceGxmProgramParameter* p = sceGxmProgramFindParameterByName(prog, name);
-                if (p) {
-                    attrs[attrCount].streamIndex = 0;
-                    attrs[attrCount].offset = offset;
-                    attrs[attrCount].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
-                    attrs[attrCount].componentCount = count;
-                    attrs[attrCount].regIndex = static_cast<unsigned short>(sceGxmProgramParameterGetResourceIndex(p));
-                    attrCount++;
+            if (idx == 2) {
+                // Compact 32-byte GpuMeshVertex stream 0 (aPosition, aNormal, aUV) + constant zero stream 1 (aLightUV, aFog)
+                auto addMeshAttr = [&](const char* name, unsigned short streamIdx, unsigned short offset, unsigned char count) {
+                    const SceGxmProgramParameter* p = sceGxmProgramFindParameterByName(prog, name);
+                    if (p) {
+                        attrs[attrCount].streamIndex = streamIdx;
+                        attrs[attrCount].offset = offset;
+                        attrs[attrCount].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+                        attrs[attrCount].componentCount = count;
+                        attrs[attrCount].regIndex = static_cast<unsigned short>(sceGxmProgramParameterGetResourceIndex(p));
+                        attrCount++;
+                    }
+                };
+                addMeshAttr("aPosition", 0, static_cast<unsigned short>(offsetof(GpuMeshVertex, x)), 3);
+                addMeshAttr("aNormal", 0, static_cast<unsigned short>(offsetof(GpuMeshVertex, nx)), 3);
+                addMeshAttr("aUV", 0, static_cast<unsigned short>(offsetof(GpuMeshVertex, u)), 2);
+                addMeshAttr("aLightUV", 1, 0, 2);
+                addMeshAttr("aFog", 1, 0, 3);
+
+                SceGxmVertexStream streams[2] {};
+                streams[0].stride = sizeof(GpuMeshVertex);
+                streams[0].indexSource = SCE_GXM_INDEX_SOURCE_INDEX_32BIT;
+                streams[1].stride = 0;
+                streams[1].indexSource = SCE_GXM_INDEX_SOURCE_INDEX_32BIT;
+
+                if (sceGxmShaderPatcherCreateVertexProgram(gxmPatcher, vertPatcherId[idx], attrs, attrCount, streams, 2, &vertPrograms[idx]) < 0) {
+                    return false;
                 }
-            };
-            addAttr("aPosition", static_cast<unsigned short>(offsetof(GLVertex, x)), 3);
-            addAttr("aUV", static_cast<unsigned short>(offsetof(GLVertex, u)), 2);
-            addAttr("aLightUV", static_cast<unsigned short>(offsetof(GLVertex, lu)), 2);
-            addAttr("aColor", static_cast<unsigned short>(offsetof(GLVertex, r)), 4);
-            addAttr("aNormal", static_cast<unsigned short>(offsetof(GLVertex, nx)), 3);
-            addAttr("aFog", static_cast<unsigned short>(offsetof(GLVertex, fogR)), 3);
+            } else {
+                auto addAttr = [&](const char* name, unsigned short offset, unsigned char count) {
+                    const SceGxmProgramParameter* p = sceGxmProgramFindParameterByName(prog, name);
+                    if (p) {
+                        attrs[attrCount].streamIndex = 0;
+                        attrs[attrCount].offset = offset;
+                        attrs[attrCount].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+                        attrs[attrCount].componentCount = count;
+                        attrs[attrCount].regIndex = static_cast<unsigned short>(sceGxmProgramParameterGetResourceIndex(p));
+                        attrCount++;
+                    }
+                };
+                addAttr("aPosition", static_cast<unsigned short>(offsetof(GLVertex, x)), 3);
+                addAttr("aUV", static_cast<unsigned short>(offsetof(GLVertex, u)), 2);
+                addAttr("aLightUV", static_cast<unsigned short>(offsetof(GLVertex, lu)), 2);
+                addAttr("aColor", static_cast<unsigned short>(offsetof(GLVertex, r)), 4);
+                addAttr("aNormal", static_cast<unsigned short>(offsetof(GLVertex, nx)), 3);
+                addAttr("aFog", static_cast<unsigned short>(offsetof(GLVertex, fogR)), 3);
 
-            SceGxmVertexStream stream {};
-            stream.stride = sizeof(GLVertex);
-            stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_32BIT;
+                SceGxmVertexStream stream {};
+                stream.stride = sizeof(GLVertex);
+                stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_32BIT;
 
-            if (sceGxmShaderPatcherCreateVertexProgram(gxmPatcher, vertPatcherId[idx], attrs, attrCount, &stream, 1, &vertPrograms[idx]) < 0) {
-                return false;
+                if (sceGxmShaderPatcherCreateVertexProgram(gxmPatcher, vertPatcherId[idx], attrs, attrCount, &stream, 1, &vertPrograms[idx]) < 0) {
+                    return false;
+                }
             }
 
             VertexUniformParams& vp = vertParams[idx];
@@ -984,6 +1014,18 @@ namespace dx::gxm {
     const uint32_t* identityIndexBuffer()
     {
         return static_cast<const uint32_t*>(identityIndexMem.base);
+    }
+
+    const void* zeroVertexStream()
+    {
+        static void* zeroBuf = nullptr;
+        if (!zeroBuf) {
+            zeroBuf = allocGpu(16, 16, false);
+            if (zeroBuf) {
+                std::memset(zeroBuf, 0, 16);
+            }
+        }
+        return zeroBuf;
     }
 
     void beginOffscreenScene()

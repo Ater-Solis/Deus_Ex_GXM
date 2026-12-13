@@ -11,10 +11,43 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <queue>
 #include <random>
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 
 namespace dx {
+#ifdef __vita__
+    namespace {
+        struct VitaPawnNativeProf {
+            uint64_t pathUs = 0;
+            uint64_t reachUs = 0;
+            uint64_t losUs = 0;
+            uint64_t pdistUs = 0;
+            uint32_t pathCalls = 0;
+            uint32_t reachCalls = 0;
+            uint32_t losCalls = 0;
+            uint32_t pdistCalls = 0;
+        } vitaPawnNatProf;
+    }
+
+    int vitaFormatPawnNativeProf(char* buf, size_t cap, int frames)
+    {
+        if (frames <= 0) {
+            return 0;
+        }
+        double invMs = 0.001 / static_cast<double>(frames);
+        int n = std::snprintf(buf, cap, " | nat: path=%.1f(%u) reach=%.1f(%u) los=%.1f(%u) pdist=%.1f(%u)",
+            vitaPawnNatProf.pathUs * invMs, vitaPawnNatProf.pathCalls / static_cast<uint32_t>(frames),
+            vitaPawnNatProf.reachUs * invMs, vitaPawnNatProf.reachCalls / static_cast<uint32_t>(frames),
+            vitaPawnNatProf.losUs * invMs, vitaPawnNatProf.losCalls / static_cast<uint32_t>(frames),
+            vitaPawnNatProf.pdistUs * invMs, vitaPawnNatProf.pdistCalls / static_cast<uint32_t>(frames));
+        vitaPawnNatProf = {};
+        return n > 0 ? n : 0;
+    }
+#endif
     int32_t clientHearSound(UObject* hearer, UObject* source, int32_t id, UObject* sound, const Vector& location, const Vector& parameters);
 
     namespace {
@@ -835,10 +868,14 @@ namespace dx {
             float close = threshold * threshold;
             float moveSize = 16.0f;
             if (!objects::editorMode()) {
+#ifdef __vita__
+                moveSize = pawn::bCanJump(self) ? std::max(128.0f, actor::CollisionRadius(self)) : std::max(64.0f, actor::CollisionRadius(self) * 2.0f);
+#else
                 moveSize = pawn::bCanJump(self) ? std::max(128.0f, actor::CollisionRadius(self)) : actor::CollisionRadius(self);
+#endif
             }
 #ifdef __vita__
-            int ticks = 36;
+            int ticks = 20;
 #else
             int ticks = 100;
 #endif
@@ -885,6 +922,7 @@ namespace dx {
                         } else if (moving == -1 && moveSize > pawn::MaxStepHeight(self)) {
                             moving = 1;
                             moveSize = pawn::MaxStepHeight(self);
+                            moveSquared = moveSize * moveSize;
                         }
                     }
                     if (painfulZone(footZone(self), self)) {
@@ -1867,14 +1905,73 @@ namespace dx {
         {
             UObject* target = vm::get<UObject*>(stack);
             vm::finish(stack);
-            vm::retBool(result, World::current && world().level && execActorReachable(self, target));
+            if (!World::current || !world().level) {
+                vm::retBool(result, false);
+                return;
+            }
+#ifdef __vita__
+            struct VitaReachCache {
+                ULevel* level = nullptr;
+                UObject* pawn = nullptr;
+                UObject* target = nullptr;
+                uint64_t frame = 0;
+                Vector loc {};
+                bool ok = false;
+            };
+            static VitaReachCache cache[64];
+            VitaReachCache& s = cache[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            Vector curLoc = actor::Location(self);
+            if (s.level == world().level && s.pawn == self && s.target == target && s.frame == world().frame
+                && (curLoc - s.loc).sizeSquared() < 16.0f * 16.0f) {
+                vm::retBool(result, s.ok);
+                return;
+            }
+            uint64_t tr0 = sceKernelGetSystemTimeWide();
+            bool ok = execActorReachable(self, target);
+            vitaPawnNatProf.reachUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tr0);
+            vitaPawnNatProf.reachCalls++;
+            s = { world().level, self, target, world().frame, curLoc, ok };
+            vm::retBool(result, ok);
+#else
+            vm::retBool(result, execActorReachable(self, target));
+#endif
         }
 
         void nativePointReachable(UObject* self, Frame& stack, void* result)
         {
             Vector point = vm::get<Vector>(stack);
             vm::finish(stack);
-            vm::retBool(result, World::current && world().level && pointReachable(self, point, false) != 0);
+            if (!World::current || !world().level) {
+                vm::retBool(result, false);
+                return;
+            }
+#ifdef __vita__
+            struct VitaPointReachCache {
+                ULevel* level = nullptr;
+                UObject* pawn = nullptr;
+                uint64_t frame = 0;
+                Vector loc {};
+                Vector pt {};
+                bool ok = false;
+            };
+            static VitaPointReachCache cache[64];
+            VitaPointReachCache& s = cache[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            Vector curLoc = actor::Location(self);
+            if (s.level == world().level && s.pawn == self && s.frame == world().frame
+                && (curLoc - s.loc).sizeSquared() < 16.0f * 16.0f
+                && (point - s.pt).sizeSquared() < 16.0f * 16.0f) {
+                vm::retBool(result, s.ok);
+                return;
+            }
+            uint64_t tr0 = sceKernelGetSystemTimeWide();
+            bool ok = pointReachable(self, point, false) != 0;
+            vitaPawnNatProf.reachUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tr0);
+            vitaPawnNatProf.reachCalls++;
+            s = { world().level, self, world().frame, curLoc, point, ok };
+            vm::retBool(result, ok);
+#else
+            vm::retBool(result, pointReachable(self, point, false) != 0);
+#endif
         }
 
         void nativeFindPathToward(UObject* self, Frame& stack, void* result)
@@ -1887,8 +1984,15 @@ namespace dx {
                 vm::ret<UObject*>(result, nullptr);
                 return;
             }
+#ifdef __vita__
+            uint64_t tp0 = sceKernelGetSystemTimeWide();
+#endif
             UObject* found = nullptr;
             UObject* next = findPathToward(self, target, singlePath, found, clear) ? found : nullptr;
+#ifdef __vita__
+            vitaPawnNatProf.pathUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tp0);
+            vitaPawnNatProf.pathCalls++;
+#endif
             vm::ret<UObject*>(result, finishPath(self, next));
         }
 
@@ -1900,8 +2004,15 @@ namespace dx {
             vm::finish(stack);
             UObject* next = nullptr;
             if (World::current) {
+#ifdef __vita__
+                uint64_t tp0 = sceKernelGetSystemTimeWide();
+#endif
                 UObject* found = nullptr;
                 next = finishPath(self, findPathTo(self, point, singlePath, found, clear) ? found : nullptr);
+#ifdef __vita__
+                vitaPawnNatProf.pathUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tp0);
+                vitaPawnNatProf.pathCalls++;
+#endif
             }
             vm::ret<UObject*>(result, next);
         }
@@ -2143,14 +2254,30 @@ namespace dx {
             UObject* other = vm::get<UObject*>(stack);
             bool ignoreDistance = vm::getBoolOpt(stack, false);
             vm::finish(stack);
+#ifdef __vita__
+            uint64_t tl0 = sceKernelGetSystemTimeWide();
+            bool ok = World::current && lineOfSightTo(self, other, false, ignoreDistance);
+            vitaPawnNatProf.losUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tl0);
+            vitaPawnNatProf.losCalls++;
+            vm::retBool(result, ok);
+#else
             vm::retBool(result, World::current && lineOfSightTo(self, other, false, ignoreDistance));
+#endif
         }
 
         void nativeCanSee(UObject* self, Frame& stack, void* result)
         {
             UObject* other = vm::get<UObject*>(stack);
             vm::finish(stack);
+#ifdef __vita__
+            uint64_t tl0 = sceKernelGetSystemTimeWide();
+            bool ok = World::current && lineOfSightTo(self, other, true, false);
+            vitaPawnNatProf.losUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tl0);
+            vitaPawnNatProf.losCalls++;
+            vm::retBool(result, ok);
+#else
             vm::retBool(result, World::current && lineOfSightTo(self, other, true, false));
+#endif
         }
 
         void nativeEAdjustJump(UObject* self, Frame& stack, void* result)
@@ -2677,12 +2804,21 @@ namespace dx {
                 anchor = moveTarget;
             }
             if (!anchor) {
+#ifdef __vita__
+                for (const VitaNavEntry& e : vitaNavigationNodes()) {
+                    if (isOverlapping(self, e.node)) {
+                        anchor = e.node;
+                        break;
+                    }
+                }
+#else
                 for (UObject* node = navigationList(); node; node = navigationpoint::nextNavigationPoint(node)) {
                     if (isOverlapping(self, node)) {
                         anchor = node;
                         break;
                     }
                 }
+#endif
             }
             if (anchor) {
                 for (int pruned = 0; pruned < (usePruned ? 2 : 1); pruned++) {
@@ -2698,6 +2834,60 @@ namespace dx {
                     }
                 }
             } else {
+#ifdef __vita__
+                for (const VitaNavEntry& e : vitaNavigationNodes()) {
+                    double distanceSquared = squared(e.loc, origin);
+                    if (!(distanceSquared < 1000000.0)) {
+                        continue;
+                    }
+                    float d2 = static_cast<float>(distanceSquared);
+                    if (static_cast<int32_t>(list.size()) < maximum) {
+                        list.emplace_back(e.node, d2);
+                        continue;
+                    }
+                    int32_t slot = -1;
+                    for (int32_t i = 0; i < static_cast<int32_t>(list.size()); i++) {
+                        if (!(d2 < list[static_cast<size_t>(i)].second)) {
+                            continue;
+                        }
+                        if (slot < 0 || list[static_cast<size_t>(slot)].second > list[static_cast<size_t>(i)].second) {
+                            slot = i;
+                        }
+                    }
+                    if (slot >= 0) {
+                        list[static_cast<size_t>(slot)] = { e.node, d2 };
+                    }
+                }
+                if (list.size() > 1) {
+                    std::sort(list.begin(), list.end(), [](const std::pair<UObject*, float>& a, const std::pair<UObject*, float>& b) {
+                        return a.second < b.second;
+                    });
+                }
+                std::vector<std::pair<UObject*, float>> reached;
+                reached.reserve(list.size());
+                static uint64_t vitaReachFrame = 0;
+                static int vitaReachCalls = 0;
+                uint64_t curFrame = World::current ? World::current->frame : 0;
+                if (curFrame != vitaReachFrame) {
+                    vitaReachFrame = curFrame;
+                    vitaReachCalls = 0;
+                }
+                vitaReachCalls++;
+                const bool tightBudget = (vitaReachCalls > 2);
+                const int maxReached = (maximum >= 16) ? (tightBudget ? 4 : (sort ? 8 : 6)) : maximum;
+                const int maxTests = (maximum >= 16) ? (tightBudget ? 6 : 12) : maximum;
+                int tested = 0;
+                for (const auto& entry : list) {
+                    if (static_cast<int>(reached.size()) >= maxReached || tested >= maxTests) {
+                        break;
+                    }
+                    tested++;
+                    if (actorReachable(self, entry.first, false)) {
+                        reached.emplace_back(entry.first, std::sqrt(entry.second));
+                    }
+                }
+                list = std::move(reached);
+#else
                 for (UObject* node = navigationList(); node; node = navigationpoint::nextNavigationPoint(node)) {
                     double distanceSquared = squared(actor::Location(node), origin);
                     if (!(distanceSquared < 1000000.0)) {
@@ -2728,6 +2918,7 @@ namespace dx {
                     }
                 }
                 list = std::move(reached);
+#endif
             }
             if (sort && list.size() > 1) {
                 std::sort(list.begin(), list.end(), [](const std::pair<UObject*, float>& a, const std::pair<UObject*, float>& b) {
@@ -2747,7 +2938,14 @@ namespace dx {
             vm::finish(stack);
             std::vector<std::pair<UObject*, float>> list;
             if (World::current && world().level) {
+#ifdef __vita__
+                uint64_t tpd0 = sceKernelGetSystemTimeWide();
+#endif
                 list = pathnodeList(self, 32, from, usePruned, true);
+#ifdef __vita__
+                vitaPawnNatProf.pdistUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tpd0);
+                vitaPawnNatProf.pdistCalls++;
+#endif
             }
             size_t index = 0;
             vm::iterate(stack, [&]() {
@@ -2769,23 +2967,30 @@ namespace dx {
             if (!World::current || !world().level) {
                 return;
             }
+#ifdef __vita__
+            uint64_t tpd0 = sceKernelGetSystemTimeWide();
+#endif
             int32_t moveFlags = calcMoveFlags(self);
             int32_t radius = truncate(static_cast<double>(actor::CollisionRadius(self)));
             int32_t height = truncate(static_cast<double>(actor::CollisionHeight(self)));
             clearPaths(self);
             using QueueItem = std::pair<int32_t, UObject*>;
-            std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> pq;
+            auto cmpGreater = [](const QueueItem& a, const QueueItem& b) { return a.first > b.first; };
+            static std::vector<QueueItem> heap;
+            heap.clear();
             for (const auto& [node, distance] : pathnodeList(self, 32, start, false, false)) {
                 int32_t d = static_cast<int32_t>(distance);
                 if (navigationpoint::visitedWeight(node) > d) {
                     navigationpoint::visitedWeight(node) = d;
-                    pq.emplace(d, node);
+                    heap.emplace_back(d, node);
+                    std::push_heap(heap.begin(), heap.end(), cmpGreater);
                 }
             }
             UClass* navClass = engineClasses().navigationPoint;
-            while (!pq.empty()) {
-                auto [curDist, node] = pq.top();
-                pq.pop();
+            while (!heap.empty()) {
+                std::pop_heap(heap.begin(), heap.end(), cmpGreater);
+                auto [curDist, node] = heap.back();
+                heap.pop_back();
                 if (curDist > navigationpoint::visitedWeight(node)) {
                     continue;
                 }
@@ -2801,10 +3006,15 @@ namespace dx {
                     int32_t nextDist = curDist + spec->distance;
                     if (navigationpoint::visitedWeight(spec->end) > nextDist) {
                         navigationpoint::visitedWeight(spec->end) = nextDist;
-                        pq.emplace(nextDist, spec->end);
+                        heap.emplace_back(nextDist, spec->end);
+                        std::push_heap(heap.begin(), heap.end(), cmpGreater);
                     }
                 }
             }
+#ifdef __vita__
+            vitaPawnNatProf.pdistUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tpd0);
+            vitaPawnNatProf.pdistCalls++;
+#endif
         }
 
         void nativeStopWaiting(UObject* self, Frame& stack, void*)

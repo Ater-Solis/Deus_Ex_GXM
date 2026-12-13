@@ -47,9 +47,9 @@ namespace dx {
         }
     }
 
-    int64_t CollisionHash::cellKey(int32_t x, int32_t y)
+    uint32_t CollisionHash::cellBucket(int32_t x, int32_t y)
     {
-        return (static_cast<int64_t>(x) << 32) ^ static_cast<int64_t>(static_cast<uint32_t>(y));
+        return ((static_cast<uint32_t>(x) * 73856093u) ^ (static_cast<uint32_t>(y) * 19349663u)) & kHashMask;
     }
 
     int32_t CollisionHash::cellOf(float value)
@@ -63,7 +63,10 @@ namespace dx {
         entries.clear();
         freeSlots.clear();
         slots.clear();
-        cells.clear();
+        for (auto& b : buckets) {
+            b.clear();
+        }
+        bucketStamp.fill(0);
         alwaysSlots.clear();
         nextOrder = 0;
     }
@@ -74,9 +77,13 @@ namespace dx {
         if (entry.always) {
             alwaysSlots.push_back(slot);
         } else {
+            bool multiCell = (entry.x0 != entry.x1) || (entry.y0 != entry.y1);
             for (int32_t x = entry.x0; x <= entry.x1; x++) {
                 for (int32_t y = entry.y0; y <= entry.y1; y++) {
-                    cells[cellKey(x, y)].push_back(slot);
+                    auto& list = buckets[cellBucket(x, y)];
+                    if (!multiCell || std::find(list.begin(), list.end(), slot) == list.end()) {
+                        list.push_back(slot);
+                    }
                 }
             }
         }
@@ -101,14 +108,7 @@ namespace dx {
         } else {
             for (int32_t x = entry.x0; x <= entry.x1; x++) {
                 for (int32_t y = entry.y0; y <= entry.y1; y++) {
-                    auto it = cells.find(cellKey(x, y));
-                    if (it == cells.end()) {
-                        continue;
-                    }
-                    drop(it->second);
-                    if (it->second.empty()) {
-                        cells.erase(it);
-                    }
+                    drop(buckets[cellBucket(x, y)]);
                 }
             }
         }
@@ -246,6 +246,13 @@ namespace dx {
     const std::vector<UObject*>& CollisionHash::query(const Vector& boxMin, const Vector& boxMax)
     {
         queryStamp++;
+        if (queryStamp == 0) {
+            for (Entry& entry : entries) {
+                entry.stamp = 0;
+            }
+            bucketStamp.fill(0);
+            queryStamp = 1;
+        }
         found.clear();
         auto consider = [&](uint32_t slot) {
             Entry& entry = entries[slot];
@@ -263,7 +270,7 @@ namespace dx {
         int32_t x1 = cellOf(boxMax.x);
         int32_t y1 = cellOf(boxMax.y);
         int64_t count = (static_cast<int64_t>(x1) - x0 + 1) * (static_cast<int64_t>(y1) - y0 + 1);
-        if (count > maxQueryCells || count > static_cast<int64_t>(cells.size())) {
+        if (count > maxQueryCells) {
             for (uint32_t slot = 0; slot < entries.size(); slot++) {
                 if (entries[slot].live && entries[slot].placed) {
                     consider(slot);
@@ -272,11 +279,12 @@ namespace dx {
         } else {
             for (int32_t x = x0; x <= x1; x++) {
                 for (int32_t y = y0; y <= y1; y++) {
-                    auto it = cells.find(cellKey(x, y));
-                    if (it == cells.end()) {
+                    uint32_t b = cellBucket(x, y);
+                    if (bucketStamp[b] == queryStamp) {
                         continue;
                     }
-                    for (uint32_t slot : it->second) {
+                    bucketStamp[b] = queryStamp;
+                    for (uint32_t slot : buckets[b]) {
                         consider(slot);
                     }
                 }

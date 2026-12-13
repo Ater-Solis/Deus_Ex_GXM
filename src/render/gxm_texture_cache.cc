@@ -432,7 +432,7 @@ namespace dx {
                         asyncProc.ready = false;
                         asyncProc.readyTex = nullptr;
                     }
-                    if (!asyncProc.busy && !asyncProc.ready && (lastFrame == 0 || frame - lastFrame >= 8)) {
+                    if (!asyncProc.busy && !asyncProc.ready && lastFrame != frame) {
                         lastFrame = frame;
                         asyncProc.owner = &procedural;
                         asyncProc.jobTex = texture;
@@ -447,7 +447,7 @@ namespace dx {
                 }
                 return &it->second;
             }
-            if (it != textures.end() && it->second.id && (lastFrame == frame || (frame - lastFrame) < 2)) {
+            if (it != textures.end() && it->second.id && lastFrame == frame) {
                 return &it->second;
             }
             bool lockedProc = false;
@@ -464,6 +464,7 @@ namespace dx {
                 }
             }
             lastFrame = frame;
+            lastSyncProcFrame = frame;
             static std::vector<uint8_t> rgba;
             rgba.clear();
             uint32_t width = 0;

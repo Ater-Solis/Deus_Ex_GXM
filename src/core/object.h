@@ -186,6 +186,7 @@ namespace dx {
 
         uint16_t nativeIndex = 0;
         uint8_t precedence = 0;
+        int8_t probeIdx = -2;
         uint32_t functionFlags = 0;
         uint16_t replicationOffset = 0;
         std::vector<UProperty*> params;

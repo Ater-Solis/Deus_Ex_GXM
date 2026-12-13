@@ -46,6 +46,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/motion.h>
 #include <psp2/power.h>
 #include <psp2/touch.h>
 #include <cstdarg>
@@ -132,30 +133,6 @@ namespace {
         vitaLogBuf.append(buf, n);
         if (vitaLogBuf.size() >= 32768) {
             vitaLogFlush();
-        }
-    }
-
-    static bool vitaHighPerfClock = false;
-
-    void vitaSetPowerMode(bool highPerf, const char* reason)
-    {
-        if (highPerf == vitaHighPerfClock) {
-            return;
-        }
-        if (highPerf) {
-            scePowerSetArmClockFrequency(444);
-            scePowerSetBusClockFrequency(222);
-            scePowerSetGpuClockFrequency(166);
-            scePowerSetGpuXbarClockFrequency(111);
-            vitaHighPerfClock = true;
-            vitaLog("[POWER] Clock -> 444MHz CPU / 166MHz GPU (%s)\n", reason);
-        } else {
-            scePowerSetArmClockFrequency(333);
-            scePowerSetBusClockFrequency(166);
-            scePowerSetGpuClockFrequency(166);
-            scePowerSetGpuXbarClockFrequency(111);
-            vitaHighPerfClock = false;
-            vitaLog("[POWER] Clock -> 333MHz CPU / 166MHz GPU (%s)\n", reason);
         }
     }
 }
@@ -863,6 +840,16 @@ namespace {
             dx::UObject* settings = dx::objects::findClass("DeusEx.MenuSettings")->defaultObject;
             dx::deusex::insertMenuButton(settings, 3, "Extra Gameplay", gameplay);
             dx::deusex::insertMenuButton(settings, 5, "Extra Graphics", screen);
+#ifdef __vita__
+            dx::UClass* vita = createExtraOptionsScreen("MenuScreenVitaOptions", "Vita Options");
+            addSwitchChoice(vita, 0, "MenuChoice_GyroAim", "|&Gyro Aim", "Use the PS Vita motion sensor (gyroscope) for fine aiming.", "GyroAim", false);
+            addEnumChoice(vita, 1, "MenuChoice_GyroSensitivity", "Gyro |&Sensitivity", "Adjusts how fast the camera turns when tilting the PS Vita.", "GyroSensitivity", { "Low", "Normal", "High", "Very High" }, 1);
+            dx::UObject* vitaDefaults = vita->defaultObject;
+            dx::deusex::spliceMenuBackground(vitaDefaults, 91, 343);
+            *reinterpret_cast<int32_t*>(vitaDefaults->propertyAddress(dx::Name("ClientHeight"))) -= 252;
+            *reinterpret_cast<int32_t*>(vitaDefaults->propertyAddress(dx::Name("helpPosY"))) -= 252;
+            dx::deusex::insertMenuButton(settings, 6, "Vita", vita);
+#endif
         }
 
         void addBotsChoice()
@@ -960,6 +947,10 @@ namespace {
             const float vitaUiScales[] = { 0.0f, 1.0f, 544.0f / 480.0f, 1.25f, 1.35f, 1.5f };
             int uiScaleIdx = std::clamp(videoSetting("UIScale", 0), 0, 5);
             dx::extension::setUIScale(vitaUiScales[uiScaleIdx]);
+            vitaGyroEnabled = videoSetting("GyroAim", 0) != 0;
+            const float vitaGyroSensTable[] = { 0.6f, 1.0f, 1.5f, 2.1f };
+            int gyroSensIdx = std::clamp(videoSetting("GyroSensitivity", 1), 0, 3);
+            vitaGyroSens = vitaGyroSensTable[gyroSensIdx];
             return;
 #else
             render.anisotropy = static_cast<float>(1 << std::clamp(videoSetting("Anisotropy", 0), 0, 4));
@@ -2217,11 +2208,26 @@ namespace {
                             vitaWheelSelected = idx;
                         }
                     } else {
-                        if (rx != 0.0f) {
-                            dx::console::key(dx::IK_MouseX, dx::IST_Axis, rx * 14.0f);
+                        float lookX = rx * 14.0f;
+                        float lookY = -ry * 11.0f;
+                        if (vitaGyroEnabled && !inCutscene && !isMainMenuMap) {
+                            SceMotionState mstate {};
+                            if (sceMotionGetState(&mstate) >= 0) {
+                                float gx = -mstate.angularVelocity.y;
+                                float gy = mstate.angularVelocity.x;
+                                constexpr float gyroDeadband = 0.025f;
+                                if (std::abs(gx) < gyroDeadband) gx = 0.0f;
+                                if (std::abs(gy) < gyroDeadband) gy = 0.0f;
+                                float scale = 16.0f * vitaGyroSens;
+                                lookX += std::clamp(gx * scale, -45.0f, 45.0f);
+                                lookY += std::clamp(gy * scale, -45.0f, 45.0f);
+                            }
                         }
-                        if (ry != 0.0f) {
-                            dx::console::key(dx::IK_MouseY, dx::IST_Axis, -ry * 11.0f);
+                        if (lookX != 0.0f) {
+                            dx::console::key(dx::IK_MouseX, dx::IST_Axis, lookX);
+                        }
+                        if (lookY != 0.0f) {
+                            dx::console::key(dx::IK_MouseY, dx::IST_Axis, lookY);
                         }
                     }
                 }
@@ -2368,6 +2374,8 @@ namespace {
 #ifdef __vita__
                     static double hudOvSum = 0, hudPlSum = 0, hudCoSum = 0;
                     static int hudProfFrames = 0;
+                    static int hudCacheHits = 0;
+                    static int hudMissUi = 0, hudMissSt = 0, hudMissSn = 0;
                     uint64_t th0 = SDL_GetPerformanceCounter();
 #endif
                     dx::vm::Call(player, dx::Name("PreRender")).obj(canvasActor).run();
@@ -2376,9 +2384,74 @@ namespace {
                     }
 #ifdef __vita__
                     uint64_t th1 = SDL_GetPerformanceCounter();
-#endif
+                    {
+                        static dx::ULevel* hudLastLevel = nullptr;
+                        static uint32_t hudLastButtons = 0;
+                        static int32_t hudLastHealth = -1;
+                        static float hudLastEnergy = -1.0f;
+                        static dx::UObject* hudLastInHand = nullptr;
+                        static dx::UObject* hudLastFrob = nullptr;
+                        static int hudSkipAge = 0;
+
+                        if (hudLastLevel != (world ? world->level : nullptr)) {
+                            renderer->canvas().clearHudSnapshot();
+                            hudLastLevel = world ? world->level : nullptr;
+                            hudSkipAge = 99;
+                        }
+
+                        static int32_t hudLastFlashKey = 0;
+                        int32_t curHealth = dx::pawn::Health(player);
+                        int32_t curEnergy = static_cast<int32_t>(dx::deusexplayer::Energy(player));
+                        dx::UObject* curInHand = dx::deusexplayer::inHand(player);
+                        dx::UObject* curFrob = dx::deusexplayer::FrobTarget(player);
+                        const dx::Vector& flashFog = dx::playerpawn::FlashFog(player);
+                        int32_t curFlashKey = (static_cast<int32_t>(dx::playerpawn::InstantFlash(player) * 16.0f) & 0xFF)
+                            | ((static_cast<int32_t>(flashFog.x * 16.0f) & 0xFF) << 8)
+                            | ((static_cast<int32_t>(flashFog.y * 16.0f) & 0xFF) << 16)
+                            | ((static_cast<int32_t>(flashFog.z * 16.0f) & 0xFF) << 24);
+                        bool interactiveUi = dx::extension::wantsMouse() || vitaWheelMode != 0 || vitaImeActive;
+                        bool stateChanged = (curFlashKey != hudLastFlashKey)
+                            || (curHealth != hudLastHealth)
+                            || (curEnergy != static_cast<int32_t>(hudLastEnergy))
+                            || (curInHand != hudLastInHand)
+                            || (curFrob != hudLastFrob)
+                            || (vitaPrevButtons != hudLastButtons);
+                        int maxSkip = (vitaLastWorkMs > 30.0) ? 3 : ((vitaLastWorkMs > 24.0) ? 2 : 1);
+
+                        bool hasSnap = renderer->canvas().hasHudSnapshot();
+                        if (!interactiveUi && !stateChanged && hudSkipAge < maxSkip && hasSnap) {
+                            renderer->canvas().replayHudSnapshot();
+                            hudSkipAge++;
+                            hudCacheHits++;
+                            vitaHudSkippedLast = true;
+                        } else {
+                            if (interactiveUi) hudMissUi++;
+                            else if (stateChanged) hudMissSt++;
+                            else if (!hasSnap) hudMissSn++;
+                            if (!interactiveUi) {
+                                renderer->canvas().beginHudRecord();
+                                dx::vm::Call(player, dx::Name("PostRenderFlash")).obj(canvasActor).run();
+                                dx::vm::Call(player, dx::Name("PostRender")).obj(canvasActor).run();
+                                renderer->canvas().endHudRecord();
+                            } else {
+                                renderer->canvas().clearHudSnapshot();
+                                dx::vm::Call(player, dx::Name("PostRenderFlash")).obj(canvasActor).run();
+                                dx::vm::Call(player, dx::Name("PostRender")).obj(canvasActor).run();
+                            }
+                            hudLastHealth = curHealth;
+                            hudLastEnergy = static_cast<float>(curEnergy);
+                            hudLastInHand = curInHand;
+                            hudLastFrob = curFrob;
+                            hudLastButtons = vitaPrevButtons;
+                            hudLastFlashKey = curFlashKey;
+                            hudSkipAge = 0;
+                            vitaHudSkippedLast = false;
+                        }
+                    }
+#else
                     dx::vm::Call(player, dx::Name("PostRenderFlash")).obj(canvasActor).run();
                     dx::vm::Call(player, dx::Name("PostRender")).obj(canvasActor).run();
+#endif
 #ifdef __vita__
                     uint64_t th2 = SDL_GetPerformanceCounter();
 #endif
@@ -2397,10 +2470,13 @@ namespace {
                     hudProfFrames++;
                     if (hudProfFrames >= 60) {
                         double inv = 1.0 / static_cast<double>(hudProfFrames);
-                        vitaLog("[HUD] avg(60f): overlays=%.1fms playerPost=%.1fms consolePost=%.1fms\n",
-                            hudOvSum * inv, hudPlSum * inv, hudCoSum * inv);
+                        vitaLog("[HUD] avg(60f): overlays=%.1fms playerPost=%.1fms(hit=%d/60 ui=%d st=%d sn=%d) consolePost=%.1fms extTick=%.1fms\n",
+                            hudOvSum * inv, hudPlSum * inv, hudCacheHits, hudMissUi, hudMissSt, hudMissSn, hudCoSum * inv, vitaExtTickSum * inv);
                         hudOvSum = hudPlSum = hudCoSum = 0;
+                        vitaExtTickSum = 0;
                         hudProfFrames = 0;
+                        hudCacheHits = 0;
+                        hudMissUi = hudMissSt = hudMissSn = 0;
                     }
 #endif
                 }
@@ -2582,7 +2658,17 @@ namespace {
                 world->tick(delta);
             }
             pollNetwork(delta);
+#ifdef __vita__
+            uint64_t tExt0 = SDL_GetPerformanceCounter();
+            vitaExtTickAccum += delta;
+            if (gui || vitaWheelMode != 0 || vitaImeActive || (vitaHudSkippedLast && vitaExtTickAccum >= 0.050f) || vitaExtTickAccum >= 0.095f) {
+                dx::extension::tick(vitaExtTickAccum);
+                vitaExtTickAccum = 0.0f;
+            }
+            vitaExtTickSum += static_cast<double>(SDL_GetPerformanceCounter() - tExt0) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency());
+#else
             dx::extension::tick(delta);
+#endif
             dx::UObject* console = scriptConsole();
             if (console) {
                 dx::vm::Call(console, dx::Name("Tick")).f(delta).run();
@@ -2649,40 +2735,7 @@ namespace {
             double audMs = static_cast<double>(tBeforeSwap - tAfterRender) * 1000.0 / freq;
             double swapMs = static_cast<double>(tAfterSwap - tBeforeSwap) * 1000.0 / freq;
             double workMs = static_cast<double>(tAfterSwap - frameStart) * 1000.0 / freq;
-            // Dynamic clock governor: stays at stock 333/166 MHz for normal gameplay/menus,
-            // ramps up to Sony's 444/222 MHz mode during heavy combat/crowded scenes, and
-            // ramps back down after ~3s of calm frames.
-            {
-                static double vitaEmaWorkMs = 20.0;
-                static int vitaHighFrames = 0;
-                static int vitaLowFrames = 0;
-                if (workMs < 200.0) {
-                    double clampedWork = std::min(workMs, 100.0);
-                    vitaEmaWorkMs = vitaEmaWorkMs * 0.85 + clampedWork * 0.15;
-                    if (!vitaHighPerfClock) {
-                        if (workMs > 30.0) {
-                            vitaHighFrames++;
-                        } else {
-                            vitaHighFrames = 0;
-                        }
-                        if ((vitaEmaWorkMs > 30.0 && vitaHighFrames >= 5) || (vitaHighFrames >= 3 && workMs > 38.0)) {
-                            vitaSetPowerMode(true, "heavy load");
-                            vitaHighFrames = 0;
-                            vitaLowFrames = 0;
-                        }
-                    } else {
-                        if (vitaEmaWorkMs < 21.0 && workMs < 24.0) {
-                            vitaLowFrames++;
-                        } else {
-                            vitaLowFrames = 0;
-                        }
-                        if (vitaLowFrames >= 90) {
-                            vitaSetPowerMode(false, "calm load");
-                            vitaLowFrames = 0;
-                        }
-                    }
-                }
-            }
+            vitaLastWorkMs = workMs;
             vitaWorkMsSum += workMs;
             vitaWorkMsMax = std::max(vitaWorkMsMax, workMs);
             vitaFrameCount++;
@@ -2694,8 +2747,8 @@ namespace {
 #else
                 unsigned err = static_cast<unsigned>(glGetError());
 #endif
-                vitaLog("[PERF] frame=%d fps=%.1f clk=%d tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
-                    frame, fps, vitaHighPerfClock ? 444 : 333, tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
+                vitaLog("[PERF] frame=%d fps=%.1f clk=333 tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
+                    frame, fps, tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
                 if (vitaFrameCount >= 30) {
                     vitaWorkMsSum = 0.0;
                     vitaWorkMsMax = 0.0;
@@ -2766,6 +2819,10 @@ namespace {
         bool vitaUpHeldFired = false;
         double vitaDownDownTime = 0.0;
         bool vitaDownHeldFired = false;
+        double vitaLastWorkMs = 0.0;
+        double vitaExtTickSum = 0.0;
+        float vitaExtTickAccum = 0.0f;
+        bool vitaHudSkippedLast = false;
         double vitaRightDownTime = 0.0;
         double vitaLeftDownTime = 0.0;
         int vitaSelectedAugHotKey = 3;
@@ -2773,6 +2830,8 @@ namespace {
         int vitaWheelSelected = -1;
         std::vector<VitaWheelEntry> vitaWheelEntries;
         dx::UFont* vitaWheelFont = nullptr;
+        bool vitaGyroEnabled = false;
+        float vitaGyroSens = 1.0f;
 #endif
     };
 }
@@ -2892,10 +2951,13 @@ int main(int argc, char** argv)
     scePowerSetGpuClockFrequency(166);
     scePowerSetGpuXbarClockFrequency(111);
     vitaLogReset();
-    vitaLog("OpenDE PS Vita Prototype starting (dynamic 333/444MHz CPU, 166/222MHz GPU, 640x368 3D, 30fps cap)...\n");
+    vitaLog("OpenDE PS Vita Prototype starting (stock 333MHz CPU, 166MHz GPU, 640x368 3D, 30fps cap)...\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    sceMotionStartSampling();
+    sceMotionSetGyroBiasCorrection(1);
+    sceMotionSetDeadband(1);
 
     if (SDL_Init(SDL_INIT_TIMER | SDL_INIT_AUDIO) != 0) {
         vitaLog("SDL_Init failed: %s\n", SDL_GetError());
@@ -2953,7 +3015,6 @@ int main(int argc, char** argv)
         vitaLog("Unknown C++ exception\n");
         result = 1;
     }
-    vitaSetPowerMode(false, "exit");
     vitaLog("Exiting with code %d\n", result);
     vitaLogFlush();
     dx::audio::shutdown();

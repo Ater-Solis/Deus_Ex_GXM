@@ -47,6 +47,7 @@ namespace dx {
         UObject* readObject();
         inline Name readName() { return Name::fromIndex(static_cast<uint32_t>(readInt())); }
         inline void jump(uint16_t offset) { code = node->script.data() + offset; }
+        [[gnu::noinline]] void stepCold(uint8_t token, UObject* context, void* result);
     };
 
     struct StateFrame : Frame {

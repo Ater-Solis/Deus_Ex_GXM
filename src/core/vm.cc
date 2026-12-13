@@ -255,117 +255,35 @@ namespace dx {
         return readObjectFast(code);
     }
 
-    void Frame::step(UObject* context, void* result)
+        [[gnu::noinline]] void warnRunaway(Frame& frame)
+        {
+            vm::critical(frame, "Runaway loop detected (over 10000000 iterations)");
+            natives().runaway = 0;
+        }
+
+        [[gnu::noinline]] void warnAccessedNone(Frame& frame)
+        {
+            vm::warn(frame, "accessed None");
+        }
+
+        [[gnu::noinline]] void warnFnNotFound(Frame& frame, Name name)
+        {
+            vm::warn(frame, "function not found: " + name.str());
+        }
+
+        [[gnu::noinline]] void warnArrayBounds(Frame& frame, int32_t index, int32_t dim)
+        {
+            vm::warn(frame, "array index out of bounds " + std::to_string(index) + "/" + std::to_string(dim));
+        }
+
+        [[gnu::noinline]] void warnMissingEndParms(Frame& frame, UFunction* function)
+        {
+            vm::warn(frame, "missing end of function parms calling " + function->pathName());
+        }
+
+    void Frame::stepCold(uint8_t token, UObject* context, void* result)
     {
-        uint8_t token = *code++;
         switch (token) {
-        case 0x00:
-        case 0x29: {
-            UProperty* property = static_cast<UProperty*>(readObjectFast(code));
-            uint8_t* address = locals + property->offset;
-            propAddr = address;
-            prop = property;
-            if (result) {
-                copyPropertyFast(property, result, address);
-            }
-            return;
-        }
-        case 0x01: {
-            UProperty* property = static_cast<UProperty*>(readObjectFast(code));
-            if (__builtin_expect(!context->data, 0)) {
-                objects::ensureLoaded(context);
-            }
-            uint8_t* address = context->data + property->offset;
-            propAddr = address;
-            prop = property;
-            if (result) {
-                copyPropertyFast(property, result, address);
-            }
-            return;
-        }
-        case 0x02: {
-            UProperty* property = static_cast<UProperty*>(readObjectFast(code));
-            uint8_t* address = context->cls->defaultObject->data + property->offset;
-            propAddr = address;
-            prop = property;
-            if (result) {
-                copyPropertyFast(property, result, address);
-            }
-            return;
-        }
-        case 0x04: {
-            UFunction* function = (node && node->isFunctionNode) ? static_cast<UFunction*>(node) : nullptr;
-            if (function && function->returnParm && *code != vm::EX_Nothing) {
-                step(object, locals + function->returnParm->offset);
-            } else {
-                step(object, nullptr);
-            }
-            code = nullptr;
-            return;
-        }
-        case 0x05: {
-            uint8_t size = readByte();
-            if (size == 0) {
-                std::string switchString;
-                step(object, &switchString);
-                while (true) {
-                    code++;
-                    uint16_t next = readWord();
-                    if (next == 0xffff) {
-                        break;
-                    }
-                    std::string value;
-                    step(object, &value);
-                    if (iequals(value, switchString)) {
-                        break;
-                    }
-                    jump(next);
-                }
-            } else {
-                size_t compare = std::min<size_t>(std::max<size_t>(size, 8), 256);
-                alignas(8) uint8_t switchBuffer[256];
-                std::memset(switchBuffer, 0, compare);
-                step(object, switchBuffer);
-                alignas(8) uint8_t valueBuffer[256];
-                while (true) {
-                    code++;
-                    uint16_t next = readWord();
-                    if (next == 0xffff) {
-                        break;
-                    }
-                    std::memset(valueBuffer, 0, compare);
-                    step(object, valueBuffer);
-                    if (std::memcmp(switchBuffer, valueBuffer, compare) == 0) {
-                        break;
-                    }
-                    jump(next);
-                }
-            }
-            return;
-        }
-        case 0x06:
-            if (++natives().runaway > 10000000) {
-                vm::critical(*this, "Runaway loop detected (over 10000000 iterations)");
-                natives().runaway = 0;
-            }
-            jump(readWord());
-            return;
-        case 0x07: {
-            if (++natives().runaway > 10000000) {
-                vm::critical(*this, "Runaway loop detected (over 10000000 iterations)");
-                natives().runaway = 0;
-            }
-            uint16_t offset = readWord();
-            uint32_t value = 0;
-            step(object, &value);
-            if (!value) {
-                jump(offset);
-            }
-            return;
-        }
-        case 0x08:
-            code = nullptr;
-            return;
         case 0x09: {
             uint16_t line = readWord();
             uint32_t value = 0;
@@ -376,44 +294,9 @@ namespace dx {
             }
             return;
         }
-        case 0x0A: {
-            uint16_t next = readWord();
-            if (next != 0xffff) {
-                step(object, nullptr);
-            }
-            return;
-        }
-        case 0x0B:
-        case 0x15:
-            return;
-        case 0x0D: {
-            Name label;
-            step(object, &label);
-            vm::gotoLabel(object, label);
-            return;
-        }
         case 0x0E: {
             std::string value;
             step(object, &value);
-            return;
-        }
-        case 0x0F:
-        case 0x14: {
-            propAddr = nullptr;
-            prop = nullptr;
-            step(object, nullptr);
-            uint8_t* target = propAddr;
-            UProperty* targetProp = prop;
-            if (!target || !targetProp) {
-                step(object, nullptr);
-                return;
-            }
-            nullContext = nullptr;
-            step(object, target);
-            if (nullContext == target) {
-                targetProp->clear(target);
-            }
-            nullContext = nullptr;
             return;
         }
         case 0x11: {
@@ -452,175 +335,6 @@ namespace dx {
             }
             return;
         }
-        case 0x13: {
-            UClass* target = static_cast<UClass*>(readObjectFast(code));
-            UObject* value = nullptr;
-            step(object, &value);
-            UClass* valueClass = cast<UClass>(value);
-            vm::ret<UObject*>(result, (valueClass && target && valueClass->isChildOf(target)) ? valueClass : nullptr);
-            return;
-        }
-        case 0x16:
-            code--;
-            return;
-        case 0x17:
-            vm::ret<UObject*>(result, context);
-            return;
-        case 0x18:
-            readWord();
-            step(object, result);
-            return;
-        case 0x19: {
-            UObject* newContext = nullptr;
-            step(context, &newContext);
-            if (newContext) {
-                code += 3;
-                step(newContext, result);
-            } else {
-                vm::warn(*this, "accessed None");
-                uint16_t skip = readWord();
-                readByte();
-                code += skip;
-                nullContext = result;
-                propAddr = nullptr;
-            }
-            return;
-        }
-        case 0x1A: {
-            int32_t index = 0;
-            step(object, &index);
-            propAddr = nullptr;
-            prop = nullptr;
-            step(context, nullptr);
-            UProperty* property = prop;
-            uint8_t* base = propAddr;
-            if (!property || !base) {
-                return;
-            }
-            if (index < 0 || index >= property->arrayDim) {
-                vm::warn(*this, "array index out of bounds " + std::to_string(index) + "/" + std::to_string(property->arrayDim));
-                index = std::clamp(index, 0, property->arrayDim - 1);
-            }
-            uint8_t* address = base + static_cast<size_t>(index) * property->elementSize();
-            propAddr = address;
-            prop = property;
-            if (result) {
-                copyPropertyFast(property, result, address);
-            }
-            return;
-        }
-        case 0x1B: {
-            Name functionName = readName();
-            UFunction* function = vm::findFunction(context, functionName);
-            if (!function) {
-                vm::warn(*this, "function not found: " + functionName.str());
-            }
-            vm::callFunction(*this, context, function, result);
-            return;
-        }
-        case 0x1C: {
-            UFunction* function = static_cast<UFunction*>(readObjectFast(code));
-            vm::callFunction(*this, context, function, result);
-            return;
-        }
-        case 0x38: {
-            Name functionName = readName();
-            UFunction* function = vm::findFunction(context, functionName, true);
-            vm::callFunction(*this, context, function, result);
-            return;
-        }
-        case 0x1D:
-            vm::ret<int32_t>(result, readInt());
-            return;
-        case 0x1E:
-            vm::ret<float>(result, readFloat());
-            return;
-        case 0x1F: {
-            const char* text = reinterpret_cast<const char*>(code);
-            size_t length = std::strlen(text);
-            code += length + 1;
-            if (result) {
-                static_cast<std::string*>(result)->assign(text, length);
-            }
-            return;
-        }
-        case 0x34: {
-            std::string text;
-            while (true) {
-                uint16_t c = readWord();
-                if (c == 0) {
-                    break;
-                }
-                text.push_back(c < 256 ? static_cast<char>(c) : '?');
-            }
-            if (result) {
-                *static_cast<std::string*>(result) = text;
-            }
-            return;
-        }
-        case 0x20:
-            vm::ret<UObject*>(result, readObject());
-            return;
-        case 0x21:
-            vm::ret<Name>(result, readName());
-            return;
-        case 0x22: {
-            Rotator value;
-            value.pitch = readInt();
-            value.yaw = readInt();
-            value.roll = readInt();
-            vm::ret<Rotator>(result, value);
-            return;
-        }
-        case 0x23: {
-            Vector value;
-            value.x = readFloat();
-            value.y = readFloat();
-            value.z = readFloat();
-            vm::ret<Vector>(result, value);
-            return;
-        }
-        case 0x24:
-            vm::ret<uint8_t>(result, readByte());
-            return;
-        case 0x25:
-            vm::ret<int32_t>(result, 0);
-            return;
-        case 0x26:
-            vm::ret<int32_t>(result, 1);
-            return;
-        case 0x27:
-            vm::ret<uint32_t>(result, 1);
-            return;
-        case 0x28:
-            vm::ret<uint32_t>(result, 0);
-            return;
-        case 0x2A:
-            vm::ret<UObject*>(result, nullptr);
-            return;
-        case 0x2B:
-            readByte();
-            step(object, result);
-            return;
-        case 0x2C:
-            vm::ret<int32_t>(result, static_cast<int32_t>(readByte()));
-            return;
-        case 0x2D:
-            step(context, result);
-            return;
-        case 0x2E: {
-            UClass* target = static_cast<UClass*>(readObjectFast(code));
-            UObject* value = nullptr;
-            step(object, &value);
-            vm::ret<UObject*>(result, (value && target && value->isA(target)) ? value : nullptr);
-            return;
-        }
-        case 0x2F:
-            step(object, result);
-            return;
-        case 0x30:
-        case 0x31:
-            return;
         case 0x32:
         case 0x33: {
             UStruct* structType = static_cast<UStruct*>(readObjectFast(code));
@@ -683,6 +397,473 @@ namespace dx {
             }
             propAddr = address;
             prop = member;
+            return;
+        }
+        case 0x05: {
+            uint8_t size = readByte();
+            if (size == 0) {
+                std::string switchString;
+                step(object, &switchString);
+                while (true) {
+                    code++;
+                    uint16_t next = readWord();
+                    if (next == 0xffff) {
+                        break;
+                    }
+                    std::string value;
+                    step(object, &value);
+                    if (iequals(value, switchString)) {
+                        break;
+                    }
+                    jump(next);
+                }
+            } else {
+                size_t compare = std::min<size_t>(std::max<size_t>(size, 8), 256);
+                alignas(8) uint8_t switchBuffer[256];
+                std::memset(switchBuffer, 0, compare);
+                step(object, switchBuffer);
+                alignas(8) uint8_t valueBuffer[256];
+                while (true) {
+                    code++;
+                    uint16_t next = readWord();
+                    if (next == 0xffff) {
+                        break;
+                    }
+                    std::memset(valueBuffer, 0, compare);
+                    step(object, valueBuffer);
+                    if (std::memcmp(switchBuffer, valueBuffer, compare) == 0) {
+                        break;
+                    }
+                    jump(next);
+                }
+            }
+            return;
+        }
+        case 0x34: {
+            std::string text;
+            while (true) {
+                uint16_t c = readWord();
+                if (c == 0) {
+                    break;
+                }
+                text.push_back(c < 256 ? static_cast<char>(c) : '?');
+            }
+            if (result) {
+                *static_cast<std::string*>(result) = text;
+            }
+            return;
+        }
+        case 0x49: {
+            std::string value;
+            step(object, &value);
+            vm::ret<uint8_t>(result, static_cast<uint8_t>(std::atoi(value.c_str())));
+            return;
+        }
+        case 0x4A: {
+            std::string value;
+            step(object, &value);
+            vm::ret<int32_t>(result, std::atoi(value.c_str()));
+            return;
+        }
+        case 0x4B: {
+            std::string value;
+            step(object, &value);
+            vm::retBool(result, iequals(value, "true") || std::atoi(value.c_str()) != 0);
+            return;
+        }
+        case 0x4C: {
+            std::string value;
+            step(object, &value);
+            vm::ret<float>(result, static_cast<float>(std::atof(value.c_str())));
+            return;
+        }
+        case 0x4D: {
+            std::string value;
+            step(object, &value);
+            Vector parsed;
+            parseVector(value, parsed);
+            vm::ret<Vector>(result, parsed);
+            return;
+        }
+        case 0x4E: {
+            std::string value;
+            step(object, &value);
+            Rotator parsed;
+            std::sscanf(value.c_str(), "%d,%d,%d", &parsed.pitch, &parsed.yaw, &parsed.roll);
+            vm::ret<Rotator>(result, parsed);
+            return;
+        }
+        case 0x52: {
+            uint8_t value = 0;
+            step(object, &value);
+            vm::ret<std::string>(result, std::to_string(value));
+            return;
+        }
+        case 0x53: {
+            int32_t value = 0;
+            step(object, &value);
+            vm::ret<std::string>(result, std::to_string(value));
+            return;
+        }
+        case 0x54: {
+            uint32_t value = 0;
+            step(object, &value);
+            vm::ret<std::string>(result, value ? "True" : "False");
+            return;
+        }
+        case 0x55: {
+            float value = 0;
+            step(object, &value);
+            vm::ret<std::string>(result, floatText(value));
+            return;
+        }
+        case 0x56: {
+            UObject* value = nullptr;
+            step(object, &value);
+            vm::ret<std::string>(result, value ? value->pathName() : "None");
+            return;
+        }
+        case 0x57: {
+            Name value;
+            step(object, &value);
+            vm::ret<std::string>(result, value.str());
+            return;
+        }
+        case 0x58: {
+            Vector value;
+            step(object, &value);
+            char buffer[128];
+            std::snprintf(buffer, sizeof(buffer), "%f,%f,%f", static_cast<double>(value.x), static_cast<double>(value.y), static_cast<double>(value.z));
+            vm::ret<std::string>(result, buffer);
+            return;
+        }
+        case 0x59: {
+            Rotator value;
+            step(object, &value);
+            char buffer[128];
+            std::snprintf(buffer, sizeof(buffer), "%d,%d,%d", value.pitch, value.yaw, value.roll);
+            vm::ret<std::string>(result, buffer);
+            return;
+        }
+        case 0x5A: {
+            std::string value;
+            step(object, &value);
+            vm::ret<Name>(result, Name(value));
+            return;
+        }
+        default:
+            (void)context;
+            throw std::runtime_error("unknown bytecode token " + std::to_string(token) + " in " + (node ? node->pathName() : std::string("?")));
+        }
+    }
+
+    void Frame::step(UObject* context, void* result)
+    {
+        uint8_t token = *code++;
+        switch (token) {
+        case 0x00:
+        case 0x29: {
+            UProperty* property = static_cast<UProperty*>(readObjectFast(code));
+            uint8_t* address = locals + property->offset;
+            propAddr = address;
+            prop = property;
+            if (result) {
+                copyPropertyFast(property, result, address);
+            }
+            return;
+        }
+        case 0x01: {
+            UProperty* property = static_cast<UProperty*>(readObjectFast(code));
+            if (__builtin_expect(!context->data, 0)) {
+                objects::ensureLoaded(context);
+            }
+            uint8_t* address = context->data + property->offset;
+            propAddr = address;
+            prop = property;
+            if (result) {
+                copyPropertyFast(property, result, address);
+            }
+            return;
+        }
+        case 0x02: {
+            UProperty* property = static_cast<UProperty*>(readObjectFast(code));
+            uint8_t* address = context->cls->defaultObject->data + property->offset;
+            propAddr = address;
+            prop = property;
+            if (result) {
+                copyPropertyFast(property, result, address);
+            }
+            return;
+        }
+        case 0x04: {
+            UFunction* function = (node && node->isFunctionNode) ? static_cast<UFunction*>(node) : nullptr;
+            if (function && function->returnParm && *code != vm::EX_Nothing) {
+                step(object, locals + function->returnParm->offset);
+            } else {
+                step(object, nullptr);
+            }
+            code = nullptr;
+            return;
+        }
+        case 0x05:
+        case 0x09:
+        case 0x0E:
+        case 0x11:
+        case 0x12:
+        case 0x32:
+        case 0x33:
+        case 0x34:
+            stepCold(token, context, result);
+            return;
+        case 0x06:
+            if (__builtin_expect(++natives().runaway > 10000000, 0)) {
+                warnRunaway(*this);
+            }
+            jump(readWord());
+            return;
+        case 0x07: {
+            if (__builtin_expect(++natives().runaway > 10000000, 0)) {
+                warnRunaway(*this);
+            }
+            uint16_t offset = readWord();
+            uint32_t value = 0;
+            step(object, &value);
+            if (!value) {
+                jump(offset);
+            }
+            return;
+        }
+        case 0x08:
+            code = nullptr;
+            return;
+        case 0x0A: {
+            uint16_t next = readWord();
+            if (next != 0xffff) {
+                step(object, nullptr);
+            }
+            return;
+        }
+        case 0x0B:
+        case 0x15:
+            return;
+        case 0x0D: {
+            Name label;
+            step(object, &label);
+            vm::gotoLabel(object, label);
+            return;
+        }
+        case 0x0F:
+        case 0x14: {
+            uint8_t lhsTok = *code;
+            uint8_t* target = nullptr;
+            UProperty* targetProp = nullptr;
+            if (lhsTok == 0x00 || lhsTok == 0x29) {
+                code++;
+                targetProp = static_cast<UProperty*>(readObjectFast(code));
+                target = locals + targetProp->offset;
+                propAddr = target;
+                prop = targetProp;
+            } else if (lhsTok == 0x01) {
+                code++;
+                targetProp = static_cast<UProperty*>(readObjectFast(code));
+                if (__builtin_expect(!object->data, 0)) {
+                    objects::ensureLoaded(object);
+                }
+                target = object->data + targetProp->offset;
+                propAddr = target;
+                prop = targetProp;
+            } else {
+                propAddr = nullptr;
+                prop = nullptr;
+                step(object, nullptr);
+                target = propAddr;
+                targetProp = prop;
+            }
+            if (!target || !targetProp) {
+                step(object, nullptr);
+                return;
+            }
+            nullContext = nullptr;
+            step(object, target);
+            if (__builtin_expect(nullContext == target, 0)) {
+                targetProp->clear(target);
+            }
+            nullContext = nullptr;
+            return;
+        }
+        case 0x13: {
+            UClass* target = static_cast<UClass*>(readObjectFast(code));
+            UObject* value = nullptr;
+            step(object, &value);
+            UClass* valueClass = cast<UClass>(value);
+            vm::ret<UObject*>(result, (valueClass && target && valueClass->isChildOf(target)) ? valueClass : nullptr);
+            return;
+        }
+        case 0x16:
+            code--;
+            return;
+        case 0x17:
+            vm::ret<UObject*>(result, context);
+            return;
+        case 0x18:
+            readWord();
+            step(object, result);
+            return;
+        case 0x19: {
+            UObject* newContext = nullptr;
+            step(context, &newContext);
+            if (__builtin_expect(newContext != nullptr, 1)) {
+                code += 3;
+                step(newContext, result);
+            } else {
+                warnAccessedNone(*this);
+                uint16_t skip = readWord();
+                readByte();
+                code += skip;
+                nullContext = result;
+                propAddr = nullptr;
+            }
+            return;
+        }
+        case 0x1A: {
+            int32_t index = 0;
+            step(object, &index);
+            propAddr = nullptr;
+            prop = nullptr;
+            step(context, nullptr);
+            UProperty* property = prop;
+            uint8_t* base = propAddr;
+            if (!property || !base) {
+                return;
+            }
+            if (__builtin_expect(index < 0 || index >= property->arrayDim, 0)) {
+                warnArrayBounds(*this, index, property->arrayDim);
+                index = std::clamp(index, 0, property->arrayDim - 1);
+            }
+            uint8_t* address = base + static_cast<size_t>(index) * property->elementSize();
+            propAddr = address;
+            prop = property;
+            if (result) {
+                copyPropertyFast(property, result, address);
+            }
+            return;
+        }
+        case 0x1B: {
+            Name functionName = readName();
+            UFunction* function = vm::findFunction(context, functionName);
+            if (__builtin_expect(!function, 0)) {
+                warnFnNotFound(*this, functionName);
+            }
+            vm::callFunction(*this, context, function, result);
+            return;
+        }
+        case 0x1C: {
+            UFunction* function = static_cast<UFunction*>(readObjectFast(code));
+            vm::callFunction(*this, context, function, result);
+            return;
+        }
+        case 0x38: {
+            Name functionName = readName();
+            UFunction* function = vm::findFunction(context, functionName, true);
+            vm::callFunction(*this, context, function, result);
+            return;
+        }
+        case 0x1D:
+            vm::ret<int32_t>(result, readInt());
+            return;
+        case 0x1E:
+            vm::ret<float>(result, readFloat());
+            return;
+        case 0x1F: {
+            const char* text = reinterpret_cast<const char*>(code);
+            size_t length = std::strlen(text);
+            code += length + 1;
+            if (result) {
+                static_cast<std::string*>(result)->assign(text, length);
+            }
+            return;
+        }
+        case 0x20:
+            vm::ret<UObject*>(result, readObjectFast(code));
+            return;
+        case 0x21:
+            vm::ret<Name>(result, readName());
+            return;
+        case 0x22: {
+            Rotator value;
+            value.pitch = readInt();
+            value.yaw = readInt();
+            value.roll = readInt();
+            vm::ret<Rotator>(result, value);
+            return;
+        }
+        case 0x23: {
+            Vector value;
+            value.x = readFloat();
+            value.y = readFloat();
+            value.z = readFloat();
+            vm::ret<Vector>(result, value);
+            return;
+        }
+        case 0x24:
+            vm::ret<uint8_t>(result, readByte());
+            return;
+        case 0x25:
+            vm::ret<int32_t>(result, 0);
+            return;
+        case 0x26:
+            vm::ret<int32_t>(result, 1);
+            return;
+        case 0x27:
+            vm::ret<uint32_t>(result, 1);
+            return;
+        case 0x28:
+            vm::ret<uint32_t>(result, 0);
+            return;
+        case 0x2A:
+            vm::ret<UObject*>(result, nullptr);
+            return;
+        case 0x2B:
+            readByte();
+            step(object, result);
+            return;
+        case 0x2C:
+            vm::ret<int32_t>(result, static_cast<int32_t>(readByte()));
+            return;
+        case 0x2D:
+            step(context, result);
+            return;
+        case 0x2E: {
+            UClass* target = static_cast<UClass*>(readObjectFast(code));
+            UObject* value = nullptr;
+            step(object, &value);
+            vm::ret<UObject*>(result, (value && target && value->isA(target)) ? value : nullptr);
+            return;
+        }
+        case 0x2F:
+            step(object, result);
+            return;
+        case 0x30:
+        case 0x31:
+            return;
+        case 0x36: {
+            const uint8_t* savedCode = code;
+            UProperty* member = static_cast<UProperty*>(readObjectFast(code));
+            UStruct* structType = static_cast<UStruct*>(member->outer);
+            if (__builtin_expect(structType->size <= 16 && structType->constructed.empty(), 1)) {
+                alignas(4) uint32_t sbuf[4] = {};
+                propAddr = nullptr;
+                step(context, sbuf);
+                uint8_t* address = propAddr ? propAddr + member->offset : nullptr;
+                if (result) {
+                    copyPropertyFast(member, result, reinterpret_cast<uint8_t*>(sbuf) + member->offset);
+                }
+                propAddr = address;
+                prop = member;
+                return;
+            }
+            code = savedCode;
+            stepCold(token, context, result);
             return;
         }
         case 0x39: {
@@ -781,46 +962,14 @@ namespace dx {
             vm::retBool(result, !value.none());
             return;
         }
-        case 0x49: {
-            std::string value;
-            step(object, &value);
-            vm::ret<uint8_t>(result, static_cast<uint8_t>(std::atoi(value.c_str())));
+        case 0x49:
+        case 0x4A:
+        case 0x4B:
+        case 0x4C:
+        case 0x4D:
+        case 0x4E:
+            stepCold(token, context, result);
             return;
-        }
-        case 0x4A: {
-            std::string value;
-            step(object, &value);
-            vm::ret<int32_t>(result, std::atoi(value.c_str()));
-            return;
-        }
-        case 0x4B: {
-            std::string value;
-            step(object, &value);
-            vm::retBool(result, iequals(value, "true") || std::atoi(value.c_str()) != 0);
-            return;
-        }
-        case 0x4C: {
-            std::string value;
-            step(object, &value);
-            vm::ret<float>(result, static_cast<float>(std::atof(value.c_str())));
-            return;
-        }
-        case 0x4D: {
-            std::string value;
-            step(object, &value);
-            Vector parsed;
-            parseVector(value, parsed);
-            vm::ret<Vector>(result, parsed);
-            return;
-        }
-        case 0x4E: {
-            std::string value;
-            step(object, &value);
-            Rotator parsed;
-            std::sscanf(value.c_str(), "%d,%d,%d", &parsed.pitch, &parsed.yaw, &parsed.roll);
-            vm::ret<Rotator>(result, parsed);
-            return;
-        }
         case 0x4F: {
             Vector value;
             step(object, &value);
@@ -839,62 +988,334 @@ namespace dx {
             vm::retBool(result, value.pitch != 0 || value.yaw != 0 || value.roll != 0);
             return;
         }
-        case 0x52: {
-            uint8_t value = 0;
-            step(object, &value);
-            vm::ret<std::string>(result, std::to_string(value));
+        case 0x52:
+        case 0x53:
+        case 0x54:
+        case 0x55:
+        case 0x56:
+        case 0x57:
+        case 0x58:
+        case 0x59:
+        case 0x5A:
+            stepCold(token, context, result);
+            return;
+        // Fast inlined hot native operators (no indirect call / lambda overhead)
+        case 114: { // Object ==
+            UObject* a = nullptr; step(object, &a);
+            UObject* b = nullptr; step(object, &b);
+            code++; // EX_EndFunctionParms
+            vm::retBool(result, a == b);
             return;
         }
-        case 0x53: {
-            int32_t value = 0;
-            step(object, &value);
-            vm::ret<std::string>(result, std::to_string(value));
+        case 119: { // Object !=
+            UObject* a = nullptr; step(object, &a);
+            UObject* b = nullptr; step(object, &b);
+            code++;
+            vm::retBool(result, a != b);
             return;
         }
-        case 0x54: {
-            uint32_t value = 0;
-            step(object, &value);
-            vm::ret<std::string>(result, value ? "True" : "False");
+        case 129: { // !bool
+            uint32_t a = 0; step(object, &a);
+            code++;
+            vm::retBool(result, a == 0);
             return;
         }
-        case 0x55: {
-            float value = 0;
-            step(object, &value);
-            vm::ret<std::string>(result, floatText(value));
+        case 130: { // bool &&
+            uint32_t a = 0; step(object, &a);
+            uint16_t skip = vm::getSkip(*this);
+            if (!a && skip != 0) {
+                code += skip;
+                vm::retBool(result, false);
+                return;
+            }
+            uint32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a != 0 && b != 0);
             return;
         }
-        case 0x56: {
-            UObject* value = nullptr;
-            step(object, &value);
-            vm::ret<std::string>(result, value ? value->pathName() : "None");
+        case 131: { // bool ^^
+            uint32_t a = 0; step(object, &a);
+            uint32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, (a != 0) != (b != 0));
             return;
         }
-        case 0x57: {
-            Name value;
-            step(object, &value);
-            vm::ret<std::string>(result, value.str());
+        case 132: { // bool ||
+            uint32_t a = 0; step(object, &a);
+            uint16_t skip = vm::getSkip(*this);
+            if (a && skip != 0) {
+                code += skip;
+                vm::retBool(result, true);
+                return;
+            }
+            uint32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a != 0 || b != 0);
             return;
         }
-        case 0x58: {
-            Vector value;
-            step(object, &value);
-            char buffer[128];
-            std::snprintf(buffer, sizeof(buffer), "%f,%f,%f", static_cast<double>(value.x), static_cast<double>(value.y), static_cast<double>(value.z));
-            vm::ret<std::string>(result, buffer);
+        case 146: { // int +
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::ret<int32_t>(result, static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b)));
             return;
         }
-        case 0x59: {
-            Rotator value;
-            step(object, &value);
-            char buffer[128];
-            std::snprintf(buffer, sizeof(buffer), "%d,%d,%d", value.pitch, value.yaw, value.roll);
-            vm::ret<std::string>(result, buffer);
+        case 147: { // int -
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::ret<int32_t>(result, static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b)));
             return;
         }
-        case 0x5A: {
-            std::string value;
-            step(object, &value);
-            vm::ret<Name>(result, Name(value));
+        case 150: { // int <
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a < b);
+            return;
+        }
+        case 151: { // int >
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a > b);
+            return;
+        }
+        case 152: { // int <=
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a <= b);
+            return;
+        }
+        case 153: { // int >=
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a >= b);
+            return;
+        }
+        case 154: { // int ==
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a == b);
+            return;
+        }
+        case 155: { // int !=
+            int32_t a = 0; step(object, &a);
+            int32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a != b);
+            return;
+        }
+        case 161: { // int +=
+            int32_t* a = vm::getRef<int32_t>(*this);
+            int32_t b = 0; step(object, &b);
+            code++;
+            *a += b;
+            vm::ret<int32_t>(result, *a);
+            return;
+        }
+        case 162: { // int -=
+            int32_t* a = vm::getRef<int32_t>(*this);
+            int32_t b = 0; step(object, &b);
+            code++;
+            *a -= b;
+            vm::ret<int32_t>(result, *a);
+            return;
+        }
+        case 163: { // ++int
+            int32_t* a = vm::getRef<int32_t>(*this);
+            code++;
+            ++*a;
+            vm::ret<int32_t>(result, *a);
+            return;
+        }
+        case 164: { // --int
+            int32_t* a = vm::getRef<int32_t>(*this);
+            code++;
+            --*a;
+            vm::ret<int32_t>(result, *a);
+            return;
+        }
+        case 165: { // int++
+            int32_t* a = vm::getRef<int32_t>(*this);
+            code++;
+            vm::ret<int32_t>(result, (*a)++);
+            return;
+        }
+        case 166: { // int--
+            int32_t* a = vm::getRef<int32_t>(*this);
+            code++;
+            vm::ret<int32_t>(result, (*a)--);
+            return;
+        }
+        case 169: { // -float
+            float a = 0; step(object, &a);
+            code++;
+            vm::ret<float>(result, -a);
+            return;
+        }
+        case 171: { // float *
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::ret<float>(result, a * b);
+            return;
+        }
+        case 172: { // float /
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::ret<float>(result, a / b);
+            return;
+        }
+        case 174: { // float +
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::ret<float>(result, a + b);
+            return;
+        }
+        case 175: { // float -
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::ret<float>(result, a - b);
+            return;
+        }
+        case 176: { // float <
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a < b);
+            return;
+        }
+        case 177: { // float >
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a > b);
+            return;
+        }
+        case 178: { // float <=
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a <= b);
+            return;
+        }
+        case 179: { // float >=
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a >= b);
+            return;
+        }
+        case 180: { // float ==
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a == b);
+            return;
+        }
+        case 181: { // float !=
+            float a = 0; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, a != b);
+            return;
+        }
+        case 184: { // float +=
+            float* a = vm::getRef<float>(*this);
+            float b = 0; step(object, &b);
+            code++;
+            *a += b;
+            vm::ret<float>(result, *a);
+            return;
+        }
+        case 185: { // float -=
+            float* a = vm::getRef<float>(*this);
+            float b = 0; step(object, &b);
+            code++;
+            *a -= b;
+            vm::ret<float>(result, *a);
+            return;
+        }
+        case 212: { // vector * float
+            Vector a; step(object, &a);
+            float b = 0; step(object, &b);
+            code++;
+            vm::ret<Vector>(result, a * b);
+            return;
+        }
+        case 213: { // float * vector
+            float a = 0; step(object, &a);
+            Vector b; step(object, &b);
+            code++;
+            vm::ret<Vector>(result, b * a);
+            return;
+        }
+        case 215: { // vector + vector
+            Vector a; step(object, &a);
+            Vector b; step(object, &b);
+            code++;
+            vm::ret<Vector>(result, a + b);
+            return;
+        }
+        case 216: { // vector - vector
+            Vector a; step(object, &a);
+            Vector b; step(object, &b);
+            code++;
+            vm::ret<Vector>(result, a - b);
+            return;
+        }
+        case 219: { // vector dot vector
+            Vector a; step(object, &a);
+            Vector b; step(object, &b);
+            code++;
+            vm::ret<float>(result, a.dot(b));
+            return;
+        }
+        case 225: { // VSize(vector)
+            Vector a; step(object, &a);
+            code++;
+            vm::ret<float>(result, a.size());
+            return;
+        }
+        case 226: { // Normal(vector)
+            Vector a; step(object, &a);
+            code++;
+            vm::ret<Vector>(result, a.normal());
+            return;
+        }
+        case 242: { // bool ==
+            uint32_t a = 0; step(object, &a);
+            uint32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, (a != 0) == (b != 0));
+            return;
+        }
+        case 243: { // bool !=
+            uint32_t a = 0; step(object, &a);
+            uint32_t b = 0; step(object, &b);
+            code++;
+            vm::retBool(result, (a != 0) != (b != 0));
+            return;
+        }
+        case 254: { // Name ==
+            Name a; step(object, &a);
+            Name b; step(object, &b);
+            code++;
+            vm::retBool(result, a == b);
+            return;
+        }
+        case 255: { // Name !=
+            Name a; step(object, &a);
+            Name b; step(object, &b);
+            code++;
+            vm::retBool(result, a != b);
             return;
         }
         default:
@@ -907,8 +1328,9 @@ namespace dx {
         } else if (token >= 0x60) {
             nativeIndex = ((token - 0x60) << 8) | readByte();
         }
-        if (nativeIndex < 0) {
-            throw std::runtime_error("unknown bytecode token " + std::to_string(token) + " in " + (node ? node->pathName() : std::string("?")));
+        if (__builtin_expect(nativeIndex < 0, 0)) {
+            stepCold(token, context, result);
+            return;
         }
         NativeRegistry& registry = natives();
         NativeFunction native = registry.byIndex[static_cast<size_t>(nativeIndex)];
@@ -1016,12 +1438,114 @@ namespace dx {
         void execute(Frame& frame)
         {
             const uint8_t* end = frame.node->script.data() + frame.node->script.size();
-            Frame* saved = natives().frame;
-            natives().frame = &frame;
+            NativeRegistry& reg = natives();
+            Frame* saved = reg.frame;
+            reg.frame = &frame;
+            UObject* const obj = frame.object;
             while (frame.code && frame.code < end) {
-                frame.step(frame.object, nullptr);
+                uint8_t tok = *frame.code;
+                switch (tok) {
+                case 0x0F:
+                case 0x14: {
+                    frame.code++;
+                    uint8_t lhsTok = *frame.code;
+                    uint8_t* target = nullptr;
+                    UProperty* targetProp = nullptr;
+                    if (lhsTok == 0x00 || lhsTok == 0x29) {
+                        frame.code++;
+                        targetProp = static_cast<UProperty*>(readObjectFast(frame.code));
+                        target = frame.locals + targetProp->offset;
+                        frame.propAddr = target;
+                        frame.prop = targetProp;
+                    } else if (lhsTok == 0x01) {
+                        frame.code++;
+                        targetProp = static_cast<UProperty*>(readObjectFast(frame.code));
+                        if (__builtin_expect(!obj->data, 0)) {
+                            objects::ensureLoaded(obj);
+                        }
+                        target = obj->data + targetProp->offset;
+                        frame.propAddr = target;
+                        frame.prop = targetProp;
+                    } else {
+                        frame.propAddr = nullptr;
+                        frame.prop = nullptr;
+                        frame.step(obj, nullptr);
+                        target = frame.propAddr;
+                        targetProp = frame.prop;
+                    }
+                    if (!target || !targetProp) {
+                        frame.step(obj, nullptr);
+                        break;
+                    }
+                    frame.nullContext = nullptr;
+                    frame.step(obj, target);
+                    if (__builtin_expect(frame.nullContext == target, 0)) {
+                        targetProp->clear(target);
+                    }
+                    frame.nullContext = nullptr;
+                    break;
+                }
+                case 0x07: {
+                    frame.code++;
+                    if (__builtin_expect(++reg.runaway > 10000000, 0)) {
+                        warnRunaway(frame);
+                    }
+                    uint16_t offset = frame.readWord();
+                    uint32_t value = 0;
+                    frame.step(obj, &value);
+                    if (!value) {
+                        frame.jump(offset);
+                    }
+                    break;
+                }
+                case 0x06: {
+                    frame.code++;
+                    if (__builtin_expect(++reg.runaway > 10000000, 0)) {
+                        warnRunaway(frame);
+                    }
+                    frame.jump(frame.readWord());
+                    break;
+                }
+                case 0x04: {
+                    frame.code++;
+                    UFunction* function = (frame.node && frame.node->isFunctionNode) ? static_cast<UFunction*>(frame.node) : nullptr;
+                    if (function && function->returnParm && *frame.code != vm::EX_Nothing) {
+                        frame.step(obj, frame.locals + function->returnParm->offset);
+                    } else {
+                        frame.step(obj, nullptr);
+                    }
+                    frame.code = nullptr;
+                    break;
+                }
+                case 0x08:
+                    frame.code = nullptr;
+                    break;
+                case 0x0B:
+                case 0x15:
+                    frame.code++;
+                    break;
+                case 0x1B: {
+                    frame.code++;
+                    Name functionName = frame.readName();
+                    UFunction* function = findFunction(obj, functionName);
+                    if (__builtin_expect(!function, 0)) {
+                        warnFnNotFound(frame, functionName);
+                    }
+                    callFunction(frame, obj, function, nullptr);
+                    break;
+                }
+                case 0x1C: {
+                    frame.code++;
+                    UFunction* function = static_cast<UFunction*>(readObjectFast(frame.code));
+                    callFunction(frame, obj, function, nullptr);
+                    break;
+                }
+                default:
+                    frame.step(obj, nullptr);
+                    break;
+                }
             }
-            natives().frame = saved;
+            reg.frame = saved;
         }
 
         RemoteHook remoteHook = nullptr;
@@ -1062,11 +1586,11 @@ namespace dx {
 
             size_t localSize = function->size + 16;
             alignas(8) uint8_t inlineLocals[256];
-            std::unique_ptr<uint8_t[]> heapLocals;
+            uint8_t* heapLocals = nullptr;
             uint8_t* localsPtr = inlineLocals;
             if (__builtin_expect(localSize > sizeof(inlineLocals), 0)) {
-                heapLocals.reset(new uint8_t[localSize]);
-                localsPtr = heapLocals.get();
+                heapLocals = new uint8_t[localSize];
+                localsPtr = heapLocals;
             }
             bool podLocals = function->constructed.empty();
             if (podLocals) {
@@ -1084,47 +1608,52 @@ namespace dx {
 
             OutParm outs[32];
             size_t outCount = 0;
-            for (UProperty* param : function->params) {
-                if (*stack.code == EX_EndFunctionParms) {
-                    break;
-                }
-                uint8_t* slot = localsPtr + param->offset;
-                stack.nullContext = nullptr;
-                if (param->propertyFlags & CPF_OutParm) {
-                    stack.propAddr = nullptr;
-                    stack.step(stack.object, slot);
-                    if (stack.propAddr && outCount < 32) {
-                        outs[outCount++] = { stack.propAddr, param };
+            if (!function->params.empty()) {
+                for (UProperty* param : function->params) {
+                    if (*stack.code == EX_EndFunctionParms) {
+                        break;
                     }
-                } else {
-                    stack.step(stack.object, slot);
+                    uint8_t* slot = localsPtr + param->offset;
+                    stack.nullContext = nullptr;
+                    if (param->propertyFlags & CPF_OutParm) {
+                        stack.propAddr = nullptr;
+                        stack.step(stack.object, slot);
+                        if (stack.propAddr && outCount < 32) {
+                            outs[outCount++] = { stack.propAddr, param };
+                        }
+                    } else {
+                        stack.step(stack.object, slot);
+                    }
+                    if (__builtin_expect(stack.nullContext == slot, 0)) {
+                        param->clear(slot);
+                    }
+                    stack.nullContext = nullptr;
                 }
-                if (stack.nullContext == slot) {
-                    param->clear(slot);
-                }
-                stack.nullContext = nullptr;
             }
-            if (*stack.code == EX_EndFunctionParms) {
+            if (__builtin_expect(*stack.code == EX_EndFunctionParms, 1)) {
                 stack.code++;
             } else {
-                warn(stack, "missing end of function parms calling " + function->pathName());
+                warnMissingEndParms(stack, function);
             }
 
+#ifndef __vita__
             traceCall("call", context, function);
+#endif
             uint32_t singular = function->functionFlags & FUNC_Singular;
-            bool remote = remoteHook && context && remoteHook(context, function, localsPtr);
-            if (remoteNative && !remote) {
-                if (!function->native) {
-                    function->native = bindNative(function);
+            bool probing = true;
+            if (context && context->stateFrame) {
+                int8_t pIdx = function->probeIdx;
+                if (__builtin_expect(pIdx == -2, 0)) {
+                    pIdx = static_cast<int8_t>(probeIndex(function->name));
+                    function->probeIdx = pIdx;
                 }
-                Frame stub;
-                stub.object = context;
-                stub.node = function;
-                stub.locals = localsPtr;
-                stub.code = function->stub.data();
-                stub.previous = &stack;
-                callNative(stub, context, function, function->native, function->returnParm ? localsPtr + function->returnParm->offset : nullptr);
-            } else if (!remote && context && isProbing(context, function->name) && !(singular && context->singular)) {
+                if (pIdx >= 0) {
+                    const StateFrame& sf = *context->stateFrame;
+                    uint64_t bit = 1ull << pIdx;
+                    probing = !(sf.disabledProbes & bit) && (!sf.state || (sf.state->ignoreMask & bit));
+                }
+            }
+            if (context && probing && !(singular && context->singular)) {
                 Frame frame;
                 frame.object = context;
                 frame.node = function;
@@ -1135,20 +1664,11 @@ namespace dx {
                     context->singular = true;
                 }
                 registry.depth++;
-                try {
-                    if (function->scriptOverride) {
-                        frame.code = function->stub.data();
-                        callNative(frame, context, function, function->scriptOverride, function->returnParm ? localsPtr + function->returnParm->offset : nullptr);
-                    } else {
-                        execute(frame);
-                    }
-                } catch (...) {
-                    registry.depth--;
-                    if (singular) {
-                        context->singular = false;
-                    }
-                    function->destroyValue(localsPtr);
-                    throw;
+                if (function->scriptOverride) {
+                    frame.code = function->stub.data();
+                    callNative(frame, context, function, function->scriptOverride, function->returnParm ? localsPtr + function->returnParm->offset : nullptr);
+                } else {
+                    execute(frame);
                 }
                 registry.depth--;
                 if (singular) {
@@ -1164,6 +1684,9 @@ namespace dx {
             }
             if (!podLocals) {
                 function->destroyValue(localsPtr);
+            }
+            if (__builtin_expect(heapLocals != nullptr, 0)) {
+                delete[] heapLocals;
             }
         }
 
@@ -1620,12 +2143,12 @@ namespace dx {
             if (remoteHook && remoteHook(object, function, bufPtr)) {
                 return;
             }
-            Frame stub;
-            stub.object = object;
-            stub.node = function;
-            stub.locals = bufPtr;
-            stub.code = function->stub.data();
             if (function->functionFlags & FUNC_Native) {
+                Frame stub;
+                stub.object = object;
+                stub.node = function;
+                stub.locals = bufPtr;
+                stub.code = function->stub.data();
                 if (!function->native) {
                     function->native = bindNative(function);
                 }
@@ -1633,7 +2156,20 @@ namespace dx {
                 return;
             }
             uint32_t singular = function->functionFlags & FUNC_Singular;
-            if (!isProbing(object, function->name) || (singular && object->singular)) {
+            bool probing = true;
+            if (object->stateFrame) {
+                int8_t pIdx = function->probeIdx;
+                if (__builtin_expect(pIdx == -2, 0)) {
+                    pIdx = static_cast<int8_t>(probeIndex(function->name));
+                    function->probeIdx = pIdx;
+                }
+                if (pIdx >= 0) {
+                    const StateFrame& sf = *object->stateFrame;
+                    uint64_t bit = 1ull << pIdx;
+                    probing = !(sf.disabledProbes & bit) && (!sf.state || (sf.state->ignoreMask & bit));
+                }
+            }
+            if (!probing || (singular && object->singular)) {
                 return;
             }
             traceCall("event", object, function);

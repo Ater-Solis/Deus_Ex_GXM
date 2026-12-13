@@ -70,6 +70,10 @@ namespace dx {
             int meshMisses = 0;
             double drawGpuStaticMs = 0.0;
             double drawMeshWithMs = 0.0;
+            double drawMeshWithHitMs = 0.0;
+            double drawMeshWithMissMs = 0.0;
+            const char* mwMaxClass = "";
+            double mwMaxSingleMs = 0.0;
             double drawBrushMs = 0.0;
             double drawSpriteMs = 0.0;
             double drawDecalMs = 0.0;
@@ -661,6 +665,7 @@ namespace dx {
 #endif
         meshDrawCaches.clear();
         brushDrawCaches.clear();
+        decalCaches.clear();
         meshBatches.clear();
         brushBatches.clear();
         meshBatchFlags.clear();
@@ -1240,7 +1245,11 @@ namespace dx {
             bottom = std::clamp(bottom, -1.0f, static_cast<float>(spanHeight) + 1.0f);
             return spans.rectVisible(static_cast<int32_t>(std::floor(left)) - 1, static_cast<int32_t>(std::floor(top)) - 1, static_cast<int32_t>(std::ceil(right)) + 1, static_cast<int32_t>(std::ceil(bottom)) + 1);
         };
+#ifdef __vita__
+        bool mirrorsActive = false;
+#else
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
+#endif
         const std::vector<BspNode>& nodes = model->nodes;
         int32_t sequence = 0;
         Vector clipA[64];
@@ -1634,8 +1643,20 @@ namespace dx {
         std::map<Key, std::vector<GLVertex>> groups;
         std::map<UTexture*, std::pair<float, float>> texelSizes;
         std::map<Key, std::vector<GLVertex>> detailGroups;
-        std::map<std::pair<int32_t, uint8_t>, std::vector<GLVertex>> mirrorGroups;
-        std::vector<std::pair<int32_t, std::pair<int32_t, uint8_t>>> mirrorNodes;
+        struct MirrorPlaneKey {
+            int32_t nx, ny, nz, dist;
+            uint8_t zone;
+            bool operator<(const MirrorPlaneKey& o) const
+            {
+                return std::tie(nx, ny, nz, dist, zone) < std::tie(o.nx, o.ny, o.nz, o.dist, o.zone);
+            }
+        };
+        struct MirrorGroupData {
+            int32_t sampleSurf = -1;
+            std::vector<GLVertex> vertices;
+        };
+        std::map<MirrorPlaneKey, MirrorGroupData> mirrorGroups;
+        std::vector<std::pair<int32_t, MirrorPlaneKey>> mirrorNodes;
         std::map<Key, std::vector<std::array<int32_t, 3>>> detailSizes;
         std::map<Key, std::vector<std::array<int32_t, 6>>> surfRanges;
         std::map<Key, std::vector<std::array<int32_t, 3>>> nodeRanges;
@@ -1709,12 +1730,24 @@ namespace dx {
                 }
                 Key key { texture, (surf.polyFlags | textureFlags(texture)) & flagMask, page, zone };
                 if ((surf.polyFlags & PF_Mirrored) && !reversed) {
-                    std::vector<GLVertex>& mirrorGroup = mirrorGroups[{ node.surf, zone }];
-                    mirrorNodes.push_back({ static_cast<int32_t>(&node - model->nodes.data()), { node.surf, zone } });
+                    Vector mNormal = model->vectors.at(static_cast<size_t>(surf.vNormal)).normal();
+                    float mDist = mNormal.dot(model->points.at(static_cast<size_t>(surf.pBase)));
+                    MirrorPlaneKey mKey {
+                        static_cast<int32_t>(std::lround(mNormal.x * 64.0f)),
+                        static_cast<int32_t>(std::lround(mNormal.y * 64.0f)),
+                        static_cast<int32_t>(std::lround(mNormal.z * 64.0f)),
+                        static_cast<int32_t>(std::lround(mDist * 0.5f)),
+                        zone
+                    };
+                    MirrorGroupData& mg = mirrorGroups[mKey];
+                    if (mg.sampleSurf < 0) {
+                        mg.sampleSurf = node.surf;
+                    }
+                    mirrorNodes.push_back({ static_cast<int32_t>(&node - model->nodes.data()), mKey });
                     for (size_t i = 1; i + 1 < polygon.size(); i++) {
-                        mirrorGroup.push_back(polygon[0]);
-                        mirrorGroup.push_back(polygon[i]);
-                        mirrorGroup.push_back(polygon[i + 1]);
+                        mg.vertices.push_back(polygon[0]);
+                        mg.vertices.push_back(polygon[i]);
+                        mg.vertices.push_back(polygon[i + 1]);
                     }
                 }
                 std::vector<GLVertex>& group = groups[key];
@@ -1893,15 +1926,16 @@ namespace dx {
         leafOrder.assign(model->leaves.size(), 0);
         levelData.batchRanges.assign(levelData.batches.size(), {});
         levelData.nodeMirror.assign(model->nodes.size(), -1);
-        std::map<std::pair<int32_t, uint8_t>, int32_t> mirrorIndex;
+        std::map<MirrorPlaneKey, int32_t> mirrorIndex;
         std::vector<GLVertex> mirrorVertices;
-        for (const auto& [key, vertices] : mirrorGroups) {
+        for (const auto& [key, mg] : mirrorGroups) {
+            const std::vector<GLVertex>& vertices = mg.vertices;
             mirrorIndex[key] = static_cast<int32_t>(levelData.mirrors.size());
-            const BspSurf& surf = model->surfs[static_cast<size_t>(key.first)];
+            const BspSurf& surf = model->surfs[static_cast<size_t>(mg.sampleSurf)];
             MirrorSurface mirror;
             mirror.normal = model->vectors.at(static_cast<size_t>(surf.vNormal)).normal();
             mirror.distance = mirror.normal.dot(model->points.at(static_cast<size_t>(surf.pBase)));
-            mirror.zone = key.second;
+            mirror.zone = key.zone;
             mirror.polyFlags = surf.polyFlags | textureFlags(asTexture(surf.texture));
             mirror.first = static_cast<int32_t>(mirrorVertices.size());
             mirror.count = static_cast<int32_t>(vertices.size());
@@ -1944,11 +1978,33 @@ namespace dx {
         }
 #ifdef __vita__
         for (const Batch& b : levelData.batches) {
-            if (b.texture && isTranslucentFlags(b.polyFlags)) {
+            if (b.texture) {
                 if (UTexture* anim = device->animated(b.texture)) {
                     device->texture(anim);
                 }
             }
+        }
+        // Pre-build static Mover lightmap atlases during map load to eliminate 150-210ms room-entry spikes (e.g. UNATCO HQ doors/elevators)
+        if (level) {
+            for (UObject* a : level->actors) {
+                if (!a || a->destroyed || !a->data || !a->isA(nameMover)) {
+                    continue;
+                }
+                if (mover::bDynamicLightMover(a)) {
+                    continue;
+                }
+                UObject* brushObj = actor::Brush(a);
+                if (!brushObj) {
+                    continue;
+                }
+                objects::ensureLoaded(brushObj);
+                UModel* brush = cast<UModel>(brushObj);
+                if (!brush || !brush->polys) {
+                    continue;
+                }
+                drawMoverSurfaces(a, brush);
+            }
+            brushBatches.clear();
         }
         auto tBuildEnd = std::chrono::steady_clock::now();
         double totalMs = std::chrono::duration<double, std::milli>(tBuildEnd - tBuildStart).count();
@@ -2031,8 +2087,6 @@ namespace dx {
         }
         bool skyActive = levelData.hasBackdrop;
 #ifdef __vita__
-        // Mirror portals (drawMirrors) are disabled on Vita, so never skip PF_Mirrored color draws
-        // or write depth-only black over mirrored glass windows / floors.
         bool mirrorsActive = false;
 #else
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
@@ -2442,7 +2496,11 @@ namespace dx {
         device->clear(false, true, 0.0f);
         device->setDepthTest(true);
         device->setDepthFunc(DepthFunc::Always);
+#ifdef DX_VITA_GXM
+        device->setDepthRange(0.9999f, 1.0f);
+#else
         device->setDepthRange(1.0f, 1.0f);
+#endif
         device->setCulling(false);
         device->setColorWrite(false);
         if (mirror.vertices.empty()) {
@@ -2457,10 +2515,24 @@ namespace dx {
 
     void SceneRenderer::drawMirrors(const View& view, const std::vector<UObject*>& actors)
     {
+#ifdef __vita__
+        if (view.recursion >= 1) {
+            return;
+        }
+#else
         if (view.recursion >= MaxFrameRecursion - 1) {
             return;
         }
+#endif
+#ifdef __vita__
+        int mirrorsDrawn = 0;
+#endif
         for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
+#ifdef __vita__
+            if (mirrorsDrawn >= 2) {
+                break;
+            }
+#endif
             bool moving = mirrorIndex >= levelData.mirrors.size();
             const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - levelData.mirrors.size()] : levelData.mirrors[mirrorIndex];
             const std::vector<ScreenSpan>* open = moving ? nullptr : &view.visibility->mirrorSpans[mirrorIndex];
@@ -2493,6 +2565,34 @@ namespace dx {
             child.fog = view.fog;
             child.clipPlanes[0] = { normal.x, normal.y, normal.z, -distance };
             child.clipCount = 1;
+#ifdef DX_VITA_GXM
+            // GXM precompiled shaders do not implement user clip planes, so encode the mirror plane
+            // directly into the projection matrix via Lengyel's oblique near-plane clipping.
+            {
+                float cw = normal.dot(child.location) - distance;
+                if (cw < -0.5f) {
+                    float lx = -axes.yAxis.dot(normal);
+                    float ly = -axes.zAxis.dot(normal);
+                    float lz = axes.xAxis.dot(normal);
+                    float lw = -cw;
+                    Mat4 proj = projectionMatrix(view.fov, viewAspect, sceneNearPlane, sceneFarPlane);
+                    auto sgn = [](float v) { return v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f); };
+                    float qx = sgn(lx) / proj[0];
+                    float qy = sgn(ly) / proj[5];
+                    float qz = -1.0f;
+                    float qw = (1.0f + proj[10]) / proj[14];
+                    float dotLq = lx * qx + ly * qy + lz * qz + lw * qw;
+                    if (std::abs(dotLq) > 1e-4f) {
+                        float scale = 2.0f / dotLq;
+                        proj[2] = lx * scale - proj[3];
+                        proj[6] = ly * scale - proj[7];
+                        proj[10] = lz * scale - proj[11];
+                        proj[14] = lw * scale - proj[15];
+                        child.viewProj = mat4Multiply(proj, viewMatrix(child.location, axes));
+                    }
+                }
+            }
+#endif
             auto pyramid = [&](const std::vector<Vector>& polygon) {
                 std::vector<Plane> planes;
                 if (polygon.size() < 3) {
@@ -2529,7 +2629,11 @@ namespace dx {
             child.cullPlanes = pyramid(mirror.hull);
             child.cullPlanes.push_back(child.clipPlanes[0]);
             child.portal = mirror.hull;
+#ifdef __vita__
+            occludeView(child, nullptr);
+#else
             occludeView(child, open);
+#endif
             drawMirrors(child, actors);
             if (levelData.hasBackdrop) {
                 markMirror(view, mirror);
@@ -2540,6 +2644,9 @@ namespace dx {
                 collectVolumetrics(child);
             }
             drawFrameContent(child, actors, nullptr, false);
+#ifdef __vita__
+            mirrorsDrawn++;
+#endif
         }
     }
 
@@ -2962,8 +3069,67 @@ namespace dx {
         actorLightPrepared.clear();
         actorLightColors.clear();
         UModel* model = levelData.model;
+        if (actor::bUnlit(actor) || !model) {
+            return;
+        }
         int32_t actorLeaf = *reinterpret_cast<int32_t*>(actor::Region(actor) + sizeof(UObject*));
-        if (actor::bUnlit(actor) || !model || actorLeaf < 0 || model->leaves.empty() || static_cast<size_t>(actorLeaf) >= model->leaves.size()) {
+        Vector actorLocation = actor::Location(actor);
+        if (actorLeaf < 0) {
+            actorLeaf = pointLeaf(actorLocation);
+            if (actorLeaf < 0) {
+                actorLeaf = pointLeaf(actorLocation + Vector { 0, 0, 16.0f });
+            }
+            if (actorLeaf < 0) {
+                actorLeaf = pointLeaf(actorLocation + Vector { 0, 0, -16.0f });
+            }
+        }
+        auto fallbackNearestLights = [&]() {
+            int bestIdx[2] = { -1, -1 };
+            float bestScore[2] = { -1.0f, -1.0f };
+            bool wantSpecial = actor::bSpecialLit(actor) != 0;
+            for (size_t i = 0; i < lights.size(); i++) {
+                UObject* l = lights[i];
+                if (!l || l == actor || l->destroyed || !l->data) {
+                    continue;
+                }
+                if ((actor::bSpecialLit(l) != 0) != wantSpecial) {
+                    continue;
+                }
+                const PreparedLight& p = lightPrepared[i];
+                if (p.radius <= 0.0f) {
+                    continue;
+                }
+                float reach = p.radius * 1.5f;
+                float distSq = (p.location - actorLocation).sizeSquared();
+                if (distSq >= reach * reach) {
+                    continue;
+                }
+                float bright = static_cast<float>(actor::LightBrightness(l));
+                float score = (1.0f - std::sqrt(distSq) / reach) * bright;
+                if (score > bestScore[0]) {
+                    bestScore[1] = bestScore[0];
+                    bestIdx[1] = bestIdx[0];
+                    bestScore[0] = score;
+                    bestIdx[0] = static_cast<int>(i);
+                } else if (score > bestScore[1]) {
+                    bestScore[1] = score;
+                    bestIdx[1] = static_cast<int>(i);
+                }
+            }
+            for (int k = 0; k < 2; k++) {
+                if (bestIdx[k] < 0) {
+                    continue;
+                }
+                size_t idx = static_cast<size_t>(bestIdx[k]);
+                PreparedLight p = lightPrepared[idx];
+                p.outer = 0.0f; // Soft omnidirectional indirect bounce
+                actorLights.push_back(lights[idx]);
+                actorLightPrepared.push_back(p);
+                actorLightColors.push_back(lightColors[idx] * 0.45f);
+            }
+        };
+        if (actorLeaf < 0 || model->leaves.empty() || static_cast<size_t>(actorLeaf) >= model->leaves.size()) {
+            fallbackNearestLights();
             return;
         }
         auto cached = actorLightCache.find(actor);
@@ -2975,7 +3141,6 @@ namespace dx {
             senders.end());
         lightConsider.clear();
         considerTag++;
-        Vector actorLocation = actor::Location(actor);
         auto consider = [&](UObject* light, int32_t factor) {
             if (!light || light->destroyed || !light->data || actor::ExtraTag(light) == considerTag) {
                 return;
@@ -3055,14 +3220,10 @@ namespace dx {
                 actor::SpecialTag(light) = std::min(actor::SpecialTag(light) + lightDelta, 255) | 1;
 #endif
             } else {
-#ifdef __vita__
-                actor::SpecialTag(light) = 0;
-#else
                 actor::SpecialTag(light) = std::max(actor::SpecialTag(light) - lightDelta, 0) & ~1;
                 if (actor::SpecialTag(light) > 0) {
                     accepted.push_back(light);
                 }
-#endif
             }
         }
         senders.clear();
@@ -3089,6 +3250,9 @@ namespace dx {
             actorLights.push_back(light);
             actorLightPrepared.push_back(prepared);
             actorLightColors.push_back(color * factor);
+        }
+        if (actorLights.empty()) {
+            fallbackNearestLights();
         }
     }
 
@@ -3232,7 +3396,7 @@ namespace dx {
             coronaTime = currentTime;
         }
 #ifdef __vita__
-        if ((sceneFrame & 3u) == 0u) {
+        {
             float delta = static_cast<float>(3.0 * (currentTime - coronaTime));
             coronaTime = currentTime;
             for (CoronaLight& corona : coronas) {
@@ -3434,7 +3598,7 @@ namespace dx {
     }
 
 #ifdef __vita__
-    void SceneRenderer::queueTranslucentGpuMesh(uint32_t flags, uint32_t texture, uint32_t vao, int32_t count, const GpuMeshUniforms& uniforms, const GLVertex* dynVerts)
+    void SceneRenderer::queueTranslucentGpuMesh(uint32_t flags, uint32_t texture, uint32_t vao, int32_t count, const GpuMeshUniforms& uniforms, const GpuMeshVertex* dynVerts)
     {
         if (translucentCount == translucentItems.size()) {
             translucentItems.emplace_back();
@@ -3554,9 +3718,9 @@ namespace dx {
                 device->setMeshUniforms(item.meshUniforms);
 #ifdef DX_VITA_GXM
                 if (item.dynVerts) {
-                    device->drawGpuVertices(item.dynVerts, item.staticCount);
+                    device->drawGpuMeshVertices(item.dynVerts, item.staticCount);
                 } else {
-                    device->drawStatic(item.staticVao, 0, item.staticCount);
+                    device->drawStaticGpuMesh(item.staticVao, item.staticCount);
                 }
 #else
                 device->drawStatic(item.staticVao, 0, item.staticCount);
@@ -3650,9 +3814,9 @@ namespace dx {
                 device->setMeshUniforms(gpuMeshUniformPool[draw.uniformIdx]);
 #ifdef DX_VITA_GXM
                 if (draw.dynVerts) {
-                    device->drawGpuVertices(draw.dynVerts, draw.count);
+                    device->drawGpuMeshVertices(draw.dynVerts, draw.count);
                 } else {
-                    device->drawStatic(draw.vao, 0, draw.count);
+                    device->drawStaticGpuMesh(draw.vao, draw.count);
                 }
 #else
                 device->drawStatic(draw.vao, 0, draw.count);
@@ -3763,7 +3927,7 @@ namespace dx {
         cache.staticHits = 0;
     }
 
-    bool SceneRenderer::drawMeshGpuStatic(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, const MeshAnimState& animState, bool doLod, int32_t vertexSubset, int32_t modelVerts)
+    bool SceneRenderer::drawMeshGpuStatic(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, const MeshAnimState& animState, bool doLod, int32_t vertexSubset, int32_t modelVerts, MeshDrawCache* existingCache)
     {
         bool skipFogBailout = (actor::bUnlit(actor) != 0)
             || (actor::Style(actor) == STY_Translucent)
@@ -3810,7 +3974,7 @@ namespace dx {
         static ProxyFastCache proxyCache;
         bool unlitActorEarly = actor::bUnlit(actor) != 0;
         if (canCacheStatic && actor == lightActor && dx::gxm::inOffscreenScene()) {
-            int32_t qf = static_cast<int32_t>(std::lround(animState.frame * 64.0f));
+            int32_t qf = static_cast<int32_t>(animState.frame * 64.0f + (animState.frame >= 0.0f ? 0.5f : -0.5f));
             if (proxyCache.frame == sceneFrame && proxyCache.actor == actor && proxyCache.mesh == mesh
                 && proxyCache.skin == actor::Skin(actor) && proxyCache.tex == actor::Texture(actor)
                 && proxyCache.style == actor::Style(actor) && proxyCache.unlit == unlitActorEarly
@@ -3852,9 +4016,9 @@ namespace dx {
         MeshDrawCache* fastCachePtr = nullptr;
         int32_t fastQFrame = 0;
         if (canCacheStatic && !isPlayerEarly && !matrixEarly && dx::gxm::inOffscreenScene()) {
-            fastCachePtr = &meshDrawCaches[{ actor, mesh, lightActor }];
+            fastCachePtr = existingCache ? existingCache : &meshDrawCaches[{ actor, mesh, lightActor }];
             MeshDrawCache& fc = *fastCachePtr;
-            fastQFrame = static_cast<int32_t>(std::lround(animState.frame * 64.0f));
+            fastQFrame = static_cast<int32_t>(animState.frame * 64.0f + (animState.frame >= 0.0f ? 0.5f : -0.5f));
             uint8_t glowEarly = actor::AmbientGlow(actor);
             if (fc.gpuFastFrame != 0 && !fc.gpuFastProcedural && !fc.gpuFastGroups.empty() && glowEarly != 255
                 && fc.gpuFastSeqIdx == animState.sequence.index() && fc.gpuFastQFrame == fastQFrame
@@ -3862,7 +4026,10 @@ namespace dx {
                 && fc.gpuFastStyle == actor::Style(actor) && fc.gpuFastUnlit == unlitActorEarly) {
                 Vector lightPosEarly = actor::Location(lightActor);
                 bool nearDynEarly = nearDynamicLight(lightPosEarly);
-                uint64_t maxFastAge = nearDynEarly ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+                bool isStationary = (actor::bStatic(actor) != 0) || (actor::Physics(actor) == 0);
+                uint64_t maxFastAge = nearDynEarly
+                    ? (6u + (static_cast<uint64_t>(actor->handle) & 3u))
+                    : (isStationary ? 90u : 24u);
                 if ((sceneFrame - fc.gpuFastFrame < maxFastAge)
                     && (unlitActorEarly || (lightPosEarly - fc.lightLoc).sizeSquared() < 48.0f * 48.0f)) {
                     bool lightsValid = true;
@@ -3932,14 +4099,14 @@ namespace dx {
         struct GroupBuild {
             size_t texSlot = 0;
             uint32_t baseFlags = 0;
-            std::vector<GLVertex> verts;
+            std::vector<GpuMeshVertex> verts;
         };
         struct LocalGroupRef {
             size_t texSlot = 0;
             uint32_t baseFlags = 0;
             uint32_t vao = 0;
             int32_t count = 0;
-            const GLVertex* dynVerts = nullptr;
+            const GpuMeshVertex* dynVerts = nullptr;
         };
         static std::vector<LocalGroupRef> localGroups;
         localGroups.clear();
@@ -3992,7 +4159,7 @@ namespace dx {
                         if (vi >= pose.size()) {
                             break;
                         }
-                        GLVertex v;
+                        GpuMeshVertex v;
                         v.x = pose[vi].x;
                         v.y = pose[vi].y;
                         v.z = pose[vi].z;
@@ -4001,7 +4168,6 @@ namespace dx {
                         v.nz = normals[vi].z;
                         v.u = tri.u[i] / 256.0f;
                         v.v = tri.v[i] / 256.0f;
-                        v.r = v.g = v.b = v.a = 1.0f;
                         dst->verts.push_back(v);
                     }
                 }
@@ -4014,7 +4180,11 @@ namespace dx {
                     GpuMeshGroup g;
                     g.texSlot = gb.texSlot;
                     g.baseFlags = gb.baseFlags;
-                    g.vao = device->createStatic(gb.verts);
+#ifdef DX_VITA_GXM
+                    g.vao = device->createStaticGpuMesh(gb.verts);
+#else
+                    g.vao = 0;
+#endif
                     g.count = static_cast<int32_t>(gb.verts.size());
                     asset.groups.push_back(g);
                 }
@@ -4030,7 +4200,10 @@ namespace dx {
             }
         }
 #ifdef DX_VITA_GXM
-        else if (!dx::gxm::inOffscreenScene() || (actor != lightActor && mesh->frameVerts <= 256) || mesh->frameVerts <= 64) {
+        else if (!dx::gxm::inOffscreenScene()
+            || (actor != lightActor && mesh->frameVerts <= 256)
+            || mesh->frameVerts <= 64
+            || ((actor::bUnlit(actor) != 0 || actor::Style(actor) == STY_Translucent || actor::Style(actor) == STY_Modulated) && mesh->frameVerts <= 160)) {
             // Animated first-person weapon overlay or animated NPC weapon/small mesh: pose in local space and stream
             // to GPU vitaMeshVert so world transform, 4-light shading, and envmap run in SGX543 hardware.
             std::vector<Vector>& pose = scratchPose;
@@ -4081,7 +4254,7 @@ namespace dx {
                     if (vi >= pose.size()) {
                         break;
                     }
-                    GLVertex v;
+                    GpuMeshVertex v;
                     v.x = pose[vi].x;
                     v.y = pose[vi].y;
                     v.z = pose[vi].z;
@@ -4090,7 +4263,6 @@ namespace dx {
                     v.nz = normals[vi].z;
                     v.u = tri.u[i] / 256.0f;
                     v.v = tri.v[i] / 256.0f;
-                    v.r = v.g = v.b = v.a = 1.0f;
                     dst->verts.push_back(v);
                 }
             }
@@ -4099,8 +4271,8 @@ namespace dx {
                 if (gb.verts.empty()) {
                     continue;
                 }
-                size_t bytes = gb.verts.size() * sizeof(GLVertex);
-                GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                size_t bytes = gb.verts.size() * sizeof(GpuMeshVertex);
+                GpuMeshVertex* gpuMem = static_cast<GpuMeshVertex*>(dx::gxm::allocFrameVertices(bytes));
                 if (!gpuMem) {
                     localGroups.clear();
                     break;
@@ -4131,6 +4303,9 @@ namespace dx {
             float gammaBoost = std::pow(0.35f, gammaExponent) / 0.35f;
             scaleGlow *= gammaBoost;
             clampedGlow = std::clamp(std::pow(std::max(clampedGlow, 0.0001f), gammaExponent), 0.0f, 1.0f);
+            ambient.x = std::pow(std::max(ambient.x, 0.0f), gammaExponent);
+            ambient.y = std::pow(std::max(ambient.y, 0.0f), gammaExponent);
+            ambient.z = std::pow(std::max(ambient.z, 0.0f), gammaExponent);
         }
 #endif
 
@@ -4149,9 +4324,12 @@ namespace dx {
             MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, lightActor }];
             Vector lightPos = actor::Location(lightActor);
             UObject* playerActor = World::current ? World::current->player() : nullptr;
-            bool isPlayer = (lightActor == playerActor);
+            bool isPlayer = !dx::gxm::inOffscreenScene() || (lightActor == playerActor) || (playerActor && actor::Owner(lightActor) == playerActor);
             bool nearDyn = nearDynamicLight(lightPos);
-            uint64_t maxLightAge = nearDyn ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+            bool isStationaryLight = (actor::bStatic(actor) != 0) || (actor::Physics(actor) == 0);
+            uint64_t maxLightAge = nearDyn
+                ? (6u + (static_cast<uint64_t>(actor->handle) & 3u))
+                : (isStationaryLight ? 90u : 24u);
             float maxMoveSq = 48.0f * 48.0f;
             bool lightCacheOk = !isPlayer && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < maxMoveSq;
             if (lightCacheOk) {
@@ -4378,12 +4556,11 @@ namespace dx {
         ULodMesh* lodMesh = cast<ULodMesh>(mesh);
         UObject* weapon = (lodMesh && !lodMesh->specialFaces.empty() && actor->isA(namePawn)) ? pawn::Weapon(actor) : nullptr;
         bool needWorld = weapon && weapon->data && !weapon->destroyed;
-        static std::vector<Vector> weaponAttachWorld;
-        weaponAttachWorld.clear();
-        std::vector<Vector>& world = weaponAttachWorld;
-        drawMeshWith(actor, actor, mesh, animSource, transform, view, needWorld ? &world : nullptr);
+        Vector corners[3] {};
+        bool hasCorners = false;
+        drawMeshWith(actor, actor, mesh, animSource, transform, view, needWorld ? corners : nullptr, needWorld ? &hasCorners : nullptr);
 
-        if (!needWorld) {
+        if (!needWorld || !hasCorners) {
             return;
         }
         UObject* weaponMeshObject = inventory::ThirdPersonMesh(weapon);
@@ -4394,18 +4571,6 @@ namespace dx {
         UMesh* weaponMesh = cast<UMesh>(weaponMeshObject);
         if (!weaponMesh || weaponMesh->frameVerts <= 0) {
             return;
-        }
-        const MeshFace& face = lodMesh->specialFaces.front();
-        Vector corners[3];
-        for (int i = 0; i < 3; i++) {
-            size_t index = face.wedge[i];
-            if (!lodMesh->remapAnimVerts.empty() && index < lodMesh->remapAnimVerts.size()) {
-                index = lodMesh->remapAnimVerts[index];
-            }
-            if (index >= world.size()) {
-                return;
-            }
-            corners[i] = world[index];
         }
         float scale = inventory::ThirdPersonScale(weapon);
         if (scale <= 0) {
@@ -4419,10 +4584,10 @@ namespace dx {
         attach.x = axisX * scale;
         attach.y = axisY * scale;
         attach.z = axisZ * scale;
-        drawMeshWith(weapon, actor, weaponMesh, weapon, attach, view, nullptr);
+        drawMeshWith(weapon, actor, weaponMesh, weapon, attach, view, nullptr, nullptr);
     }
 
-    void SceneRenderer::drawMeshWith(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, std::vector<Vector>* worldOut)
+    void SceneRenderer::drawMeshWith(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, Vector* specialCornersOut, bool* hasSpecialCornersOut)
     {
         MeshAnimState animState;
         animState.sequence = actor::AnimSequence(animSource);
@@ -4432,6 +4597,17 @@ namespace dx {
             animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
         }
         MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, lightActor }];
+#ifdef __vita__
+        {
+            uint64_t tg0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
+            if (!specialCornersOut && drawMeshGpuStatic(actor, lightActor, mesh, animSource, transform, view, animState, false, 0, mesh->frameVerts, &cache)) {
+                if (tg0) {
+                    vitaProf.drawGpuStaticMs += static_cast<double>(sceKernelGetSystemTimeWide() - tg0) * 0.001;
+                }
+                return;
+            }
+        }
+#endif
         bool sameAnim = cache.valid && cache.sequence == animState.sequence && cache.frame == animState.frame;
         for (int slot = 0; slot < 4 && sameAnim; slot++) {
             sameAnim = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
@@ -4471,25 +4647,29 @@ namespace dx {
             }
         }
 #ifdef __vita__
-        {
-            uint64_t tg0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
-            if (!worldOut && drawMeshGpuStatic(actor, lightActor, mesh, animSource, transform, view, animState, doLod, vertexSubset, lodMesh ? static_cast<int32_t>(lodMesh->modelVerts) : mesh->frameVerts)) {
-                if (tg0) {
-                    vitaProf.drawGpuStaticMs += static_cast<double>(sceKernelGetSystemTimeWide() - tg0) * 0.001;
-                }
-                return;
-            }
-        }
         uint64_t tmw0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
+        bool mwWasMiss = false;
         struct ScopedMeshWithTimer {
             uint64_t t0;
+            bool& isMiss;
+            UObject* act;
             ~ScopedMeshWithTimer()
             {
                 if (t0) {
-                    vitaProf.drawMeshWithMs += static_cast<double>(sceKernelGetSystemTimeWide() - t0) * 0.001;
+                    double ms = static_cast<double>(sceKernelGetSystemTimeWide() - t0) * 0.001;
+                    vitaProf.drawMeshWithMs += ms;
+                    if (isMiss) {
+                        vitaProf.drawMeshWithMissMs += ms;
+                    } else {
+                        vitaProf.drawMeshWithHitMs += ms;
+                    }
+                    if (ms > vitaProf.mwMaxSingleMs) {
+                        vitaProf.mwMaxSingleMs = ms;
+                        vitaProf.mwMaxClass = (act && act->cls) ? act->cls->name.c_str() : "?";
+                    }
                 }
             }
-        } scopedMeshWithTimer { tmw0 };
+        } scopedMeshWithTimer { tmw0, mwWasMiss, actor };
         if (sameGeometry) {
             if ((cache.lodTarget < 0.0f) != (targetSubset < 0.0f)
                 || (targetSubset >= 0.0f && std::abs(cache.lodTarget - targetSubset) > std::max(12.0f, targetSubset * 0.2f))) {
@@ -4515,7 +4695,7 @@ namespace dx {
         std::vector<Vector>& normals = scratchNormals;
         std::vector<Vector>& world = scratchWorld;
         std::vector<Vector>& worldNormals = scratchWorldNormals;
-        auto computeGeometry = [&]() {
+        auto computeGeometry = [&](bool skipWorldTransform) {
             int32_t requested = lodMesh && doLod ? vertexSubset + static_cast<int32_t>(lodMesh->specialVerts) : mesh->frameVerts;
             int32_t returned = mesh->animatedPose(animState, poseCaches[{ animSource, mesh }], pose, requested);
             if (lodMesh && doLod) {
@@ -4563,6 +4743,9 @@ namespace dx {
                     normals[static_cast<size_t>(triangle.vertex[i])] += normal;
                 }
             }
+            if (skipWorldTransform) {
+                return;
+            }
 #ifdef __vita__
             transformPoseNeon(transform.origin, transform.x, transform.y, transform.z, pose, normals, world, worldNormals);
 #else
@@ -4574,22 +4757,31 @@ namespace dx {
             }
 #endif
         };
+#ifdef DX_VITA_GXM
+        const bool canGpuLocalMiss = (!view.fog || volumetrics.empty())
+            && (renderMode == RenderMode::Textured || renderMode == RenderMode::Unlit || renderMode == RenderMode::LightingOnly);
+#endif
         if (!sameGeometry) {
 #ifdef DX_VITA_GXM
-            cache.gpuLocal = false;
-#endif
-#ifdef __vita__
             bool lodOk = (cache.lodTarget < 0.0f) == (targetSubset < 0.0f)
                 && (targetSubset < 0.0f || std::abs(cache.lodTarget - targetSubset) <= std::max(12.0f, targetSubset * 0.2f));
             if (sameAnim && lodOk && !cache.localPose.empty() && cache.localNormals.size() == cache.localPose.size()) {
-                transformPoseNeon(transform.origin, transform.x, transform.y, transform.z, cache.localPose, cache.localNormals, world, worldNormals);
-                boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
                 cache.transform = transform;
-                cache.world.swap(world);
-                cache.worldNormals.swap(worldNormals);
+                if (!canGpuLocalMiss) {
+                    cache.gpuLocal = false;
+                    transformPoseNeon(transform.origin, transform.x, transform.y, transform.z, cache.localPose, cache.localNormals, world, worldNormals);
+                    boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
+                    cache.world.swap(world);
+                    cache.worldNormals.swap(worldNormals);
+                }
             } else {
-                computeGeometry();
-                boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
+                cache.gpuLocal = false;
+                computeGeometry(canGpuLocalMiss);
+                if (!canGpuLocalMiss) {
+                    boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
+                    cache.world.swap(world);
+                    cache.worldNormals.swap(worldNormals);
+                }
                 cache.valid = true;
                 cache.transform = transform;
                 cache.sequence = animState.sequence;
@@ -4599,17 +4791,15 @@ namespace dx {
                     cache.blendFrames[slot] = animState.blendFrames[slot];
                 }
                 cache.lodTarget = targetSubset;
-                cache.world.swap(world);
-                cache.worldNormals.swap(worldNormals);
-                cache.localPose = pose;
-                cache.localNormals = normals;
+                cache.localPose.swap(pose);
+                cache.localNormals.swap(normals);
                 cache.lodTriangles = triangleSource == &lodTriangles;
                 if (cache.lodTriangles) {
                     cache.triangles.swap(lodTriangles);
                 }
             }
 #else
-            computeGeometry();
+            computeGeometry(false);
             boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
             cache.valid = true;
             cache.transform = transform;
@@ -4634,13 +4824,46 @@ namespace dx {
 #ifdef __vita__
         bool envCacheOk = !cache.hasEnv || (view.location - cache.eye).sizeSquared() < 64.0f || (sceneFrame - cache.cachedFrame < 4);
         uint64_t maxCacheAge = cache.staticHits >= 2 ? 300 : 30;
+        auto extractSpecialCorners = [&](const std::vector<Vector>& mw, const std::vector<Vector>& lp) {
+            if (!specialCornersOut || !lodMesh || lodMesh->specialFaces.empty()) {
+                return;
+            }
+            const MeshFace& face = lodMesh->specialFaces.front();
+            for (int i = 0; i < 3; i++) {
+                size_t idx = face.wedge[i];
+                if (!lodMesh->remapAnimVerts.empty() && idx < lodMesh->remapAnimVerts.size()) {
+                    idx = lodMesh->remapAnimVerts[idx];
+                }
+                if (idx < mw.size()) {
+                    specialCornersOut[i] = mw[idx];
+                } else if (idx < lp.size()) {
+                    const Vector& p = lp[idx];
+                    specialCornersOut[i] = transform.origin + transform.x * p.x + transform.y * p.y + transform.z * p.z;
+                } else {
+                    return;
+                }
+            }
+            if (hasSpecialCornersOut) {
+                *hasSpecialCornersOut = true;
+            }
+        };
         if (sameGeometry && (cache.cachedFrame == sceneFrame || (cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < (nearDynamicLight(actor::Location(actor)) ? 4u : maxCacheAge))))) {
             vitaProf.meshFastHits++;
-            if (cache.cachedFrame != sceneFrame && cache.cacheable && !cache.hasEnv) {
+            if (cache.cachedFrame != sceneFrame && cache.cacheable && (cache.gpuLocal || !cache.hasEnv)) {
                 if (cache.staticHits < 2) {
                     cache.staticHits++;
                     if (cache.staticHits == 2) {
                         for (EmittedGroup& g : cache.groups) {
+#ifdef DX_VITA_GXM
+                            if (cache.gpuLocal) {
+                                if (!g.lightmap && !g.gpuVertices.empty() && !g.staticVao) {
+                                    g.staticVao = device->createStaticGpuMesh(g.gpuVertices);
+                                    g.staticCount = static_cast<int32_t>(g.gpuVertices.size());
+                                    g.gpuVertices.clear();
+                                    g.gpuVertices.shrink_to_fit();
+                                }
+                            } else
+#endif
                             if (!g.translucent && !g.lightmap && !g.vertices.empty() && !g.staticVao) {
                                 g.staticVao = device->createStatic(g.vertices);
                                 g.staticCount = static_cast<int32_t>(g.vertices.size());
@@ -4651,9 +4874,7 @@ namespace dx {
                     }
                 }
             }
-            if (worldOut) {
-                *worldOut = meshWorld;
-            }
+            extractSpecialCorners(meshWorld, cache.localPose);
 #ifdef DX_VITA_GXM
             if (cache.gpuLocal) {
                 GpuMeshUniforms u = cache.gpuUniforms;
@@ -4677,12 +4898,12 @@ namespace dx {
                         } else {
                             pushGpuMeshDraw(0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u);
                         }
-                    } else if (!g.vertices.empty()) {
-                        size_t bytes = g.vertices.size() * sizeof(GLVertex);
-                        GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                    } else if (!g.gpuVertices.empty()) {
+                        size_t bytes = g.gpuVertices.size() * sizeof(GpuMeshVertex);
+                        GpuMeshVertex* gpuMem = static_cast<GpuMeshVertex*>(dx::gxm::allocFrameVertices(bytes));
                         if (gpuMem) {
-                            std::memcpy(gpuMem, g.vertices.data(), bytes);
-                            int32_t count = static_cast<int32_t>(g.vertices.size());
+                            std::memcpy(gpuMem, g.gpuVertices.data(), bytes);
+                            int32_t count = static_cast<int32_t>(g.gpuVertices.size());
                             if (g.translucent) {
                                 queueTranslucentGpuMesh(g.flags, g.texture, 0, count, u, gpuMem);
                             } else {
@@ -4698,11 +4919,17 @@ namespace dx {
             return;
         }
         vitaProf.meshMisses++;
+        mwWasMiss = true;
         {
             Vector lightPos = actor::Location(lightActor);
+            UObject* playerActor = World::current ? World::current->player() : nullptr;
+            bool isPlayer = !dx::gxm::inOffscreenScene() || (lightActor == playerActor) || (playerActor && actor::Owner(lightActor) == playerActor);
             bool nearDyn = nearDynamicLight(lightPos);
-            uint64_t maxLightAge = nearDyn ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
-            bool lightCacheOk = cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
+            bool isStationaryLight = (actor::bStatic(actor) != 0) || (actor::Physics(actor) == 0);
+            uint64_t maxLightAge = nearDyn
+                ? (6u + (static_cast<uint64_t>(actor->handle) & 3u))
+                : (isStationaryLight ? 90u : 24u);
+            bool lightCacheOk = !isPlayer && cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
             if (lightCacheOk) {
                 for (size_t li = 0; li < cache.lights.actors.size(); li++) {
                     UObject* l = cache.lights.actors[li];
@@ -4775,9 +5002,7 @@ namespace dx {
         bool cacheHit = sameGeometry && cache.cacheable && sameVector(cache.eye, view.location) && cache.slotInfo == slotInfo && cache.slotFlags == slotFlags && cache.actorFlags == actorFlags && cache.unlitActor == unlitActor && cache.scaleGlow == scaleGlow && cache.glowScale == clampedGlow && sameVector(cache.ambient, ambient) && sameLights(cache.lights);
 #endif
         if (cacheHit) {
-            if (worldOut) {
-                *worldOut = meshWorld;
-            }
+            extractSpecialCorners(meshWorld, cache.localPose);
 #ifdef DX_VITA_GXM
             if (cache.gpuLocal) {
                 GpuMeshUniforms u = cache.gpuUniforms;
@@ -4801,12 +5026,12 @@ namespace dx {
                         } else {
                             pushGpuMeshDraw(0, g.dynCount, g.dynVerts, g.flags, g.texture, g.key, u);
                         }
-                    } else if (!g.vertices.empty()) {
-                        size_t bytes = g.vertices.size() * sizeof(GLVertex);
-                        GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                    } else if (!g.gpuVertices.empty()) {
+                        size_t bytes = g.gpuVertices.size() * sizeof(GpuMeshVertex);
+                        GpuMeshVertex* gpuMem = static_cast<GpuMeshVertex*>(dx::gxm::allocFrameVertices(bytes));
                         if (gpuMem) {
-                            std::memcpy(gpuMem, g.vertices.data(), bytes);
-                            int32_t count = static_cast<int32_t>(g.vertices.size());
+                            std::memcpy(gpuMem, g.gpuVertices.data(), bytes);
+                            int32_t count = static_cast<int32_t>(g.gpuVertices.size());
                             if (g.translucent) {
                                 queueTranslucentGpuMesh(g.flags, g.texture, 0, count, u, gpuMem);
                             } else {
@@ -4822,6 +5047,196 @@ namespace dx {
             return;
         }
 #ifdef DX_VITA_GXM
+        if (canGpuLocalMiss && !cache.localPose.empty()) {
+            bool cacheableGpu = glow != 255;
+            for (const GLTextureInfo* info : slotInfo) {
+                if (info && info->procedural) {
+                    cacheableGpu = false;
+                    break;
+                }
+            }
+            GpuMeshUniforms u {};
+            u.origin[0] = transform.origin.x; u.origin[1] = transform.origin.y; u.origin[2] = transform.origin.z;
+            u.xAxis[0] = transform.x.x; u.xAxis[1] = transform.x.y; u.xAxis[2] = transform.x.z;
+            u.yAxis[0] = transform.y.x; u.yAxis[1] = transform.y.y; u.yAxis[2] = transform.y.z;
+            u.zAxis[0] = transform.z.x; u.zAxis[1] = transform.z.y; u.zAxis[2] = transform.z.z;
+            u.eye[0] = view.location.x; u.eye[1] = view.location.y; u.eye[2] = view.location.z;
+            float gpuScaleGlow = scaleGlow;
+            float gpuClampedGlow = clampedGlow;
+            Vector gpuAmbient = ambient;
+            if (!dx::gxm::inOffscreenScene() && gammaExponent > 0.01f && gammaExponent < 0.999f) {
+                float gammaBoost = std::pow(0.35f, gammaExponent) / 0.35f;
+                gpuScaleGlow *= gammaBoost;
+                gpuClampedGlow = std::clamp(std::pow(std::max(gpuClampedGlow, 0.0001f), gammaExponent), 0.0f, 1.0f);
+                gpuAmbient.x = std::pow(std::max(gpuAmbient.x, 0.0f), gammaExponent);
+                gpuAmbient.y = std::pow(std::max(gpuAmbient.y, 0.0f), gammaExponent);
+                gpuAmbient.z = std::pow(std::max(gpuAmbient.z, 0.0f), gammaExponent);
+            }
+            u.ambient[0] = gpuAmbient.x; u.ambient[1] = gpuAmbient.y; u.ambient[2] = gpuAmbient.z;
+            u.params[0] = 1.4f * gpuScaleGlow;
+            u.params[1] = gpuClampedGlow;
+            int32_t lc = 0;
+            if (!unlitActor && renderMode != RenderMode::Unlit) {
+                for (size_t i = 0; i < actorLights.size() && lc < 4; i++) {
+                    if (actorLights[i] == lightActor) {
+                        continue;
+                    }
+                    const PreparedLight& p = actorLightPrepared[i];
+                    if (p.radius <= 0.0f) {
+                        continue;
+                    }
+                    u.lightPos[lc * 4 + 0] = p.location.x;
+                    u.lightPos[lc * 4 + 1] = p.location.y;
+                    u.lightPos[lc * 4 + 2] = p.location.z;
+                    u.lightPos[lc * 4 + 3] = 1.0f / p.radius;
+                    u.lightColor[lc * 4 + 0] = actorLightColors[i].x;
+                    u.lightColor[lc * 4 + 1] = actorLightColors[i].y;
+                    u.lightColor[lc * 4 + 2] = actorLightColors[i].z;
+                    u.lightColor[lc * 4 + 3] = p.radius * p.radius;
+                    u.lightSpot[lc * 4 + 0] = p.spotDirection.x;
+                    u.lightSpot[lc * 4 + 1] = p.spotDirection.y;
+                    u.lightSpot[lc * 4 + 2] = p.spotDirection.z;
+                    u.lightSpot[lc * 4 + 3] = p.outer;
+                    lc++;
+                }
+            }
+            u.lightCount = lc;
+
+            releaseMeshCacheVbos(cache);
+            cache.slotInfo = slotInfo;
+            cache.slotFlags = slotFlags;
+            cache.actorFlags = actorFlags;
+            cache.unlitActor = unlitActor;
+            cache.scaleGlow = scaleGlow;
+            cache.glowScale = clampedGlow;
+            cache.ambient = ambient;
+            cache.eye = view.location;
+            storeLights(cache.lights);
+
+            for (EmittedGroup& g : cache.groups) {
+                g.gpuVertices.clear();
+            }
+            size_t usedGroups = 0;
+            std::vector<size_t>& slotGroupsGpu = scratchSlotGroups;
+            slotGroupsGpu.assign(skins.size() * 4, 0);
+            bool usedEnvGpu = false;
+            const Vector* lpData = cache.localPose.data();
+            const Vector* lnData = cache.localNormals.data();
+            const size_t lpSize = cache.localPose.size();
+            const size_t lnSize = cache.localNormals.size();
+            const size_t reserveVerts = triangleSource->size() * 3;
+            constexpr float inv256 = 1.0f / 256.0f;
+            for (const MeshTriangle& triangle : *triangleSource) {
+                uint32_t flags = triangle.polyFlags | actorFlags;
+                if (flags & PF_Invisible) {
+                    continue;
+                }
+                if (triangle.textureIndex < 0 || static_cast<size_t>(triangle.textureIndex) >= environmentSlot) {
+                    continue;
+                }
+                size_t slot = static_cast<size_t>(triangle.textureIndex);
+                if ((flags & PF_Environment) || !skins[slot]) {
+                    slot = environmentSlot;
+                }
+                const GLTextureInfo* info = slotInfo[slot];
+                if (!info) {
+                    continue;
+                }
+                flags |= slotFlags[slot];
+                if ((flags & PF_Masked) && !info->masked && skins[slot]) {
+                    if (UTexture* animTex = device->animated(skins[slot])) {
+                        if (const GLTextureInfo* mInfo = device->maskedTexture(animTex)) {
+                            info = mInfo;
+                        }
+                    }
+                }
+                if (flags & PF_Environment) {
+                    usedEnvGpu = true;
+                }
+                bool translucent = isTranslucentFlags(flags);
+                bool unlit = unlitActor || (flags & PF_Unlit);
+                bool modulated = (flags & PF_Modulated) != 0;
+                uint32_t mode = (flags & PF_Translucent) ? 1u : (modulated ? 2u : ((flags & PF_Masked) ? 3u : 0u));
+                size_t& groupNumber = slotGroupsGpu[slot * 4 + mode];
+                if (!groupNumber) {
+                    if (usedGroups >= cache.groups.size()) {
+                        cache.groups.emplace_back();
+                    }
+                    EmittedGroup& group = cache.groups[usedGroups++];
+                    group.key = (static_cast<uint64_t>(info->id) << 8) | mode;
+                    group.flags = flags & (PF_Translucent | PF_Modulated | PF_Masked);
+                    group.texture = info->id;
+                    group.translucent = translucent;
+                    group.lightmap = 0;
+                    group.lightMask = 0;
+                    group.cull = false;
+                    group.gpuParam2 = modulated ? 2.0f : (unlit ? 1.0f : 0.0f);
+                    group.gpuParam3 = (flags & PF_Environment) ? 1.0f : 0.0f;
+                    if (group.gpuVertices.capacity() < reserveVerts) {
+                        group.gpuVertices.reserve(reserveVerts);
+                    }
+                    groupNumber = usedGroups;
+                }
+                std::vector<GpuMeshVertex>& out = cache.groups[groupNumber - 1].gpuVertices;
+                size_t i0 = static_cast<size_t>(triangle.vertex[0]);
+                size_t i1 = static_cast<size_t>(triangle.vertex[1]);
+                size_t i2 = static_cast<size_t>(triangle.vertex[2]);
+                if (i0 >= lpSize || i1 >= lpSize || i2 >= lpSize) {
+                    continue;
+                }
+                size_t base = out.size();
+                out.resize(base + 3);
+                GpuMeshVertex* dst = out.data() + base;
+                const size_t idxs[3] = { i0, i1, i2 };
+                for (int i = 0; i < 3; i++) {
+                    size_t idx = idxs[i];
+                    GpuMeshVertex& v = dst[i];
+                    v.x = lpData[idx].x;
+                    v.y = lpData[idx].y;
+                    v.z = lpData[idx].z;
+                    if (idx < lnSize) {
+                        v.nx = lnData[idx].x;
+                        v.ny = lnData[idx].y;
+                        v.nz = lnData[idx].z;
+                    } else {
+                        v.nx = 0.0f; v.ny = 0.0f; v.nz = 1.0f;
+                    }
+                    v.u = static_cast<float>(triangle.u[i]) * inv256;
+                    v.v = static_cast<float>(triangle.v[i]) * inv256;
+                }
+            }
+            cache.groups.resize(usedGroups);
+            cache.gpuLocal = true;
+            cache.gpuUniforms = u;
+            cache.cacheable = cacheableGpu;
+            cache.hasEnv = usedEnvGpu;
+            cache.cachedFrame = sceneFrame;
+            extractSpecialCorners(meshWorld, cache.localPose);
+            for (EmittedGroup& g : cache.groups) {
+                g.dynVerts = nullptr;
+                g.dynCount = 0;
+                g.dynFrame = 0;
+                if (!g.gpuVertices.empty()) {
+                    size_t bytes = g.gpuVertices.size() * sizeof(GpuMeshVertex);
+                    GpuMeshVertex* gpuMem = static_cast<GpuMeshVertex*>(dx::gxm::allocFrameVertices(bytes));
+                    if (gpuMem) {
+                        std::memcpy(gpuMem, g.gpuVertices.data(), bytes);
+                        int32_t count = static_cast<int32_t>(g.gpuVertices.size());
+                        g.dynVerts = gpuMem;
+                        g.dynCount = count;
+                        g.dynFrame = sceneFrame;
+                        u.params[2] = g.gpuParam2;
+                        u.params[3] = g.gpuParam3;
+                        if (g.translucent) {
+                            queueTranslucentGpuMesh(g.flags, g.texture, 0, count, u, gpuMem);
+                        } else {
+                            pushGpuMeshDraw(0, count, gpuMem, g.flags, g.texture, g.key, u);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if (cache.gpuLocal) {
             if (!cache.localPose.empty() && cache.localNormals.size() == cache.localPose.size()) {
                 transformPoseNeon(transform.origin, transform.x, transform.y, transform.z, cache.localPose, cache.localNormals, world, worldNormals);
@@ -4829,7 +5244,7 @@ namespace dx {
                 cache.world.swap(world);
                 cache.worldNormals.swap(worldNormals);
             } else {
-                computeGeometry();
+                computeGeometry(false);
                 boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
                 cache.world.swap(world);
                 cache.worldNormals.swap(worldNormals);
@@ -4839,9 +5254,7 @@ namespace dx {
             cache.gpuLocal = false;
         }
 #endif
-        if (worldOut) {
-            *worldOut = meshWorld;
-        }
+        extractSpecialCorners(meshWorld, cache.localPose);
 
         bool cacheable = glow != 255;
         for (const GLTextureInfo* info : slotInfo) {
@@ -5396,6 +5809,17 @@ namespace dx {
         appendGroups(cache.groups, brushBatches);
     }
 
+#ifdef __vita__
+    namespace {
+        struct VitaDecalBatch {
+            uint32_t texId = 0;
+            std::vector<GLVertex> verts;
+        };
+        bool vitaBatchingDecals = false;
+        std::vector<VitaDecalBatch> vitaDecalBatches;
+    }
+#endif
+
     void SceneRenderer::drawDecal(UObject* actor, const View& view)
     {
         World* world = World::current;
@@ -5403,10 +5827,101 @@ namespace dx {
         if (!world || !model || world->level != levelData.level) {
             return;
         }
-        auto found = world->decals.pieces.find(actor);
-        if (found == world->decals.pieces.end()) {
+#ifdef __vita__
+        static const Name nameShadow("Shadow");
+        if (actor->isA(nameShadow)) {
+            UObject* owner = actor::Owner(actor);
+            if (!owner || owner->destroyed || !owner->data || actor::bHidden(owner)) {
+                return;
+            }
+            if (owner == world->player() && !pawn::bBehindView(owner)) {
+                return;
+            }
+            Vector start = actor::Location(owner);
+            if ((start - view.location).sizeSquared() > 1200.0f * 1200.0f) {
+                return;
+            }
+            UTexture* texture = asTexture(actor::Texture(actor));
+            if (!texture && levelData.levelInfo) {
+                texture = asTexture(levelinfo::DefaultTexture(levelData.levelInfo));
+            }
+            if (UTexture* matrix = matrixTexture(world->player())) {
+                texture = matrix;
+            }
+            texture = device->animated(texture);
+            const GLTextureInfo* info = device->texture(texture);
+            if (!info) {
+                return;
+            }
+            DecalMeshCache& dcache = decalCaches[actor];
+            dcache.lastFrame = sceneFrame;
+            if (dcache.texId != info->id || (start - dcache.firstPt).sizeSquared() > 0.0625f) {
+                dcache.texId = info->id;
+                dcache.firstPt = start;
+                dcache.verts.clear();
+                CheckResult hit;
+                if (world->bspLineCheck(hit, start, start - Vector { 0, 0, 256.0f }, {}) && hit.normal.z > 0.2f) {
+                    float radius = std::max(actor::CollisionRadius(owner), 16.0f);
+                    float heightAbove = std::max(0.0f, (start.z - actor::CollisionHeight(owner)) - hit.location.z);
+                    float scale = std::clamp(1.0f - heightAbove / 200.0f, 0.25f, 1.0f);
+                    float half = radius * 1.15f * scale;
+                    Vector n = hit.normal.normal();
+                    Vector uAxis = (std::abs(n.x) < 0.9f ? Vector { 1, 0, 0 } : Vector { 0, 1, 0 }).cross(n).normal();
+                    Vector vAxis = n.cross(uAxis);
+                    Vector c = hit.location + n * 0.75f;
+                    Vector p0 = c - uAxis * half - vAxis * half;
+                    Vector p1 = c + uAxis * half - vAxis * half;
+                    Vector p2 = c + uAxis * half + vAxis * half;
+                    Vector p3 = c - uAxis * half + vAxis * half;
+                    auto pushV = [&](const Vector& pt, float u, float v) {
+                        GLVertex gv;
+                        gv.x = pt.x; gv.y = pt.y; gv.z = pt.z;
+                        gv.u = u; gv.v = v;
+                        gv.r = 1.0f; gv.g = 1.0f; gv.b = 1.0f;
+                        dcache.verts.push_back(gv);
+                    };
+                    dcache.verts.reserve(6);
+                    pushV(p0, 0.0f, 0.0f); pushV(p1, 1.0f, 0.0f); pushV(p2, 1.0f, 1.0f);
+                    pushV(p0, 0.0f, 0.0f); pushV(p2, 1.0f, 1.0f); pushV(p3, 0.0f, 1.0f);
+                }
+            }
+            if (dcache.verts.empty()) {
+                return;
+            }
+            if (vitaBatchingDecals) {
+                VitaDecalBatch* dst = nullptr;
+                for (VitaDecalBatch& b : vitaDecalBatches) {
+                    if (b.texId == info->id) {
+                        dst = &b;
+                        break;
+                    }
+                }
+                if (!dst) {
+                    vitaDecalBatches.push_back({ info->id, {} });
+                    dst = &vitaDecalBatches.back();
+                }
+                dst->verts.insert(dst->verts.end(), dcache.verts.begin(), dcache.verts.end());
+                return;
+            }
+            applyBlend(PF_Modulated, 0);
+            device->setCulling(false);
+            device->setDepthWrite(false);
+            device->bindTexture(info->id);
+            device->draw(dcache.verts, Primitive::Triangles);
+            device->setDepthWrite(true);
+            device->setBlend(BlendMode::Opaque);
             return;
         }
+#endif
+        auto found = world->decals.pieces.find(actor);
+        if (found == world->decals.pieces.end() || found->second.empty()) {
+            return;
+        }
+#ifdef __vita__
+        if ((actor::Location(actor) - view.location).sizeSquared() > 1200.0f * 1200.0f) {
+            return;
+        }
+#endif
         UTexture* texture = asTexture(actor::Texture(actor));
         if (!texture && levelData.levelInfo) {
             texture = asTexture(levelinfo::DefaultTexture(levelData.levelInfo));
@@ -5419,9 +5934,71 @@ namespace dx {
         if (!info) {
             return;
         }
+        float drawScale = actor::DrawScale(actor);
+#ifdef __vita__
+        const auto& pieces = found->second;
+        const Vector& firstPt = pieces.front().vertices[0];
+        const Vector& lastPt = pieces.back().vertices[2];
+        DecalMeshCache& dcache = decalCaches[actor];
+        bool hit = (dcache.pieceCount == pieces.size()
+            && dcache.texId == info->id
+            && dcache.drawScale == drawScale
+            && sameVector(dcache.firstPt, firstPt)
+            && sameVector(dcache.lastPt, lastPt));
+        dcache.lastFrame = sceneFrame;
+        if (!hit) {
+            dcache.pieceCount = pieces.size();
+            dcache.texId = info->id;
+            dcache.drawScale = drawScale;
+            dcache.firstPt = firstPt;
+            dcache.lastPt = lastPt;
+            dcache.verts.clear();
+            float textureScale = texture->data && texture::DrawScale(texture) > 0 ? texture::DrawScale(texture) : 1.0f;
+            float uSize = static_cast<float>(info->width) * textureScale * drawScale;
+            float vSize = static_cast<float>(info->height) * textureScale * drawScale;
+            static std::vector<Vector> polygon;
+            for (const DecalPiece& piece : pieces) {
+                if (piece.surf < 0 || static_cast<size_t>(piece.surf) >= model->surfs.size()) {
+                    continue;
+                }
+                const BspSurf& surf = model->surfs[static_cast<size_t>(piece.surf)];
+                Vector lift = model->vectors[static_cast<size_t>(surf.vNormal)].normal() * 0.75f;
+                Vector uAxis = (piece.vertices[1] - piece.vertices[0]).normal();
+                Vector vAxis = (piece.vertices[3] - piece.vertices[0]).normal();
+                const std::vector<int32_t>& nodes = piece.nodes.empty() ? levelData.surfNodes[static_cast<size_t>(piece.surf)] : piece.nodes;
+                for (int32_t node : nodes) {
+                    const BspNode& bspNode = model->nodes[static_cast<size_t>(node)];
+                    if (bspNode.numVertices < 3) {
+                        continue;
+                    }
+                    polygon.assign(piece.vertices.begin(), piece.vertices.end());
+                    clipDecalToNode(model, node, polygon);
+                    if (polygon.size() < 3) {
+                        continue;
+                    }
+                    for (size_t i = 1; i + 1 < polygon.size(); i++) {
+                        for (size_t corner : { size_t { 0 }, i, i + 1 }) {
+                            const Vector& point = polygon[corner];
+                            GLVertex vertex;
+                            vertex.x = point.x + lift.x;
+                            vertex.y = point.y + lift.y;
+                            vertex.z = point.z + lift.z;
+                            vertex.u = (point - piece.vertices[0]).dot(uAxis) / uSize;
+                            vertex.v = (point - piece.vertices[0]).dot(vAxis) / vSize;
+                            vertex.r = 1.0f;
+                            vertex.g = 1.0f;
+                            vertex.b = 1.0f;
+                            dcache.verts.push_back(vertex);
+                        }
+                    }
+                }
+            }
+        }
+        const std::vector<GLVertex>& vertices = dcache.verts;
+#else
         float textureScale = texture->data && texture::DrawScale(texture) > 0 ? texture::DrawScale(texture) : 1.0f;
-        float uSize = static_cast<float>(info->width) * textureScale * actor::DrawScale(actor);
-        float vSize = static_cast<float>(info->height) * textureScale * actor::DrawScale(actor);
+        float uSize = static_cast<float>(info->width) * textureScale * drawScale;
+        float vSize = static_cast<float>(info->height) * textureScale * drawScale;
         std::vector<GLVertex> vertices;
         std::vector<Vector> polygon;
         for (const DecalPiece& piece : found->second) {
@@ -5460,17 +6037,36 @@ namespace dx {
                 }
             }
         }
+#endif
         if (vertices.empty()) {
             return;
         }
         if (levelData.levelInfo) {
             decal::LastRenderedTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
         }
+#ifdef __vita__
+        if (vitaBatchingDecals) {
+            VitaDecalBatch* dst = nullptr;
+            for (VitaDecalBatch& b : vitaDecalBatches) {
+                if (b.texId == info->id) {
+                    dst = &b;
+                    break;
+                }
+            }
+            if (!dst) {
+                vitaDecalBatches.push_back({ info->id, {} });
+                dst = &vitaDecalBatches.back();
+            }
+            dst->verts.insert(dst->verts.end(), vertices.begin(), vertices.end());
+            return;
+        }
+#endif
         applyBlend(PF_Modulated, 0);
         device->setCulling(false);
         device->setDepthWrite(false);
         device->bindTexture(info->id);
         device->draw(vertices, Primitive::Triangles);
+        device->setDepthWrite(true);
         device->setBlend(BlendMode::Opaque);
     }
 
@@ -5837,9 +6433,12 @@ namespace dx {
                         }
                     }
                     const std::vector<MeshTriangle>* triangleSource = job.baseTriangles;
+                    bool reusedLodTris = false;
                     if (doLod) {
-                        lodAlphas.assign(job.lodMesh->modelVerts, 0.0f);
+                        bool canReuseLodTris = cache.lodTriangles && !cache.triangles.empty()
+                            && cache.lodTarget >= 0.0f && std::abs(cache.lodTarget - job.targetSubset) <= 4.0f;
                         if (doMorph) {
+                            lodAlphas.assign(job.lodMesh->modelVerts, 0.0f);
                             float inverse = 1.0f / (job.targetSubset * job.lodMesh->lodMorph);
                             for (int32_t i = vertexSubset - 1; i > nonMorph; i--) {
                                 float alpha = std::min(1.0f, static_cast<float>(i - nonMorph) * inverse);
@@ -5853,9 +6452,16 @@ namespace dx {
                                 }
                                 lodAlphas[static_cast<size_t>(i)] = alpha;
                             }
+                        } else if (!canReuseLodTris) {
+                            lodAlphas.assign(job.lodMesh->modelVerts, 0.0f);
                         }
-                        job.lodMesh->lodTriangles(vertexSubset, doMorph, nonMorph, lodAlphas, lodTriangles);
-                        triangleSource = &lodTriangles;
+                        if (canReuseLodTris) {
+                            triangleSource = &cache.triangles;
+                            reusedLodTris = true;
+                        } else {
+                            job.lodMesh->lodTriangles(vertexSubset, doMorph, nonMorph, lodAlphas, lodTriangles);
+                            triangleSource = &lodTriangles;
+                        }
                     }
                     bool needNormals = !job.unlitActor || cache.hasEnv;
                     if (needNormals) {
@@ -5909,13 +6515,15 @@ namespace dx {
                         cache.blendSequences[slot] = job.animState.blendSequences[slot];
                         cache.blendFrames[slot] = job.animState.blendFrames[slot];
                     }
-                    cache.lodTarget = job.targetSubset;
+                    if (!reusedLodTris) {
+                        cache.lodTarget = job.targetSubset;
+                        cache.lodTriangles = (triangleSource == &lodTriangles);
+                        if (cache.lodTriangles) {
+                            cache.triangles.swap(lodTriangles);
+                        }
+                    }
                     cache.localPose.swap(pose);
                     cache.localNormals.swap(normals);
-                    cache.lodTriangles = (triangleSource == &lodTriangles);
-                    if (cache.lodTriangles) {
-                        cache.triangles.swap(lodTriangles);
-                    }
                 } else {
                     cache.transform = job.transform;
                     if (job.needSpecialWorld && job.lodMesh && !job.lodMesh->specialFaces.empty()) {
@@ -5941,13 +6549,13 @@ namespace dx {
                         g.dynVerts = nullptr;
                         g.dynCount = 0;
                         g.dynFrame = 0;
-                        if (!g.staticVao && !g.vertices.empty()) {
-                            size_t bytes = g.vertices.size() * sizeof(GLVertex);
-                            GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                        if (!g.staticVao && !g.gpuVertices.empty()) {
+                            size_t bytes = g.gpuVertices.size() * sizeof(GpuMeshVertex);
+                            GpuMeshVertex* gpuMem = static_cast<GpuMeshVertex*>(dx::gxm::allocFrameVertices(bytes));
                             if (gpuMem) {
-                                std::memcpy(gpuMem, g.vertices.data(), bytes);
+                                std::memcpy(gpuMem, g.gpuVertices.data(), bytes);
                                 g.dynVerts = gpuMem;
-                                g.dynCount = static_cast<int32_t>(g.vertices.size());
+                                g.dynCount = static_cast<int32_t>(g.gpuVertices.size());
                                 g.dynFrame = job.sceneFrame;
                             }
                         }
@@ -5966,7 +6574,7 @@ namespace dx {
                 const size_t lpSize = lp.size();
                 const size_t lnSize = ln.size();
                 for (SceneRenderer::EmittedGroup& g : cache.groups) {
-                    g.vertices.clear();
+                    g.gpuVertices.clear();
                 }
                 size_t usedGroups = 0;
                 slotGroups.assign(job.slotCount * 4, 0);
@@ -6014,39 +6622,35 @@ namespace dx {
                         group.cull = false;
                         group.gpuParam2 = modulated ? 2.0f : (unlit ? 1.0f : 0.0f);
                         group.gpuParam3 = (flags & PF_Environment) ? 1.0f : 0.0f;
-                        if (group.vertices.capacity() < reserveVerts) {
-                            group.vertices.reserve(reserveVerts);
+                        if (group.gpuVertices.capacity() < reserveVerts) {
+                            group.gpuVertices.reserve(reserveVerts);
                         }
                         groupNumber = usedGroups;
                     }
-                    std::vector<GLVertex>& out = cache.groups[groupNumber - 1].vertices;
+                    std::vector<GpuMeshVertex>& out = cache.groups[groupNumber - 1].gpuVertices;
                     size_t i0 = static_cast<size_t>(triangle.vertex[0]);
                     size_t i1 = static_cast<size_t>(triangle.vertex[1]);
                     size_t i2 = static_cast<size_t>(triangle.vertex[2]);
                     if (i0 >= lpSize || i1 >= lpSize || i2 >= lpSize) {
                         continue;
                     }
-                    size_t base = out.size();
-                    out.resize(base + 3);
-                    GLVertex* dst = out.data() + base;
                     const size_t idxs[3] = { i0, i1, i2 };
                     constexpr float inv256 = 1.0f / 256.0f;
                     for (int i = 0; i < 3; i++) {
                         size_t idx = idxs[i];
-                        GLVertex& v = dst[i];
-                        v.x = lpData[idx].x;
-                        v.y = lpData[idx].y;
-                        v.z = lpData[idx].z;
+                        const Vector& p = lpData[idx];
+                        float nx = 0.0f, ny = 0.0f, nz = 1.0f;
                         if (idx < lnSize) {
-                            v.nx = lnData[idx].x;
-                            v.ny = lnData[idx].y;
-                            v.nz = lnData[idx].z;
-                        } else {
-                            v.nx = 0.0f; v.ny = 0.0f; v.nz = 1.0f;
+                            nx = lnData[idx].x;
+                            ny = lnData[idx].y;
+                            nz = lnData[idx].z;
                         }
-                        v.u = static_cast<float>(triangle.u[i]) * inv256;
-                        v.v = static_cast<float>(triangle.v[i]) * inv256;
-                        v.r = 1.0f; v.g = 1.0f; v.b = 1.0f; v.a = 1.0f;
+                        out.push_back(GpuMeshVertex {
+                            p.x, p.y, p.z,
+                            nx, ny, nz,
+                            static_cast<float>(triangle.u[i]) * inv256,
+                            static_cast<float>(triangle.v[i]) * inv256
+                        });
                     }
                 }
                 for (size_t gi = 0; gi < usedGroups; gi++) {
@@ -6054,13 +6658,13 @@ namespace dx {
                     g.dynVerts = nullptr;
                     g.dynCount = 0;
                     g.dynFrame = 0;
-                    if (!g.vertices.empty()) {
-                        size_t bytes = g.vertices.size() * sizeof(GLVertex);
-                        GLVertex* gpuMem = static_cast<GLVertex*>(dx::gxm::allocFrameVertices(bytes));
+                    if (!g.gpuVertices.empty()) {
+                        size_t bytes = g.gpuVertices.size() * sizeof(GpuMeshVertex);
+                        GpuMeshVertex* gpuMem = static_cast<GpuMeshVertex*>(dx::gxm::allocFrameVertices(bytes));
                         if (gpuMem) {
-                            std::memcpy(gpuMem, g.vertices.data(), bytes);
+                            std::memcpy(gpuMem, g.gpuVertices.data(), bytes);
                             g.dynVerts = gpuMem;
-                            g.dynCount = static_cast<int32_t>(g.vertices.size());
+                            g.dynCount = static_cast<int32_t>(g.gpuVertices.size());
                             g.dynFrame = job.sceneFrame;
                         }
                     }
@@ -6402,12 +7006,6 @@ namespace dx {
                     hasBlend = true;
                 }
             }
-            // Skip static/small meshes that drawMeshGpuStatic handles directly from VRAM VBOs!
-            if (!hasBlend && (actor::AnimRate(animSource) == 0.0f || mesh->frameVerts <= 64)
-                && !(view.fog && !volumetrics.empty())
-                && (renderMode == RenderMode::Textured || renderMode == RenderMode::Unlit || renderMode == RenderMode::LightingOnly)) {
-                continue;
-            }
             MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, actor }];
             bool sameAnim = cache.valid && cache.sequence == animState.sequence && cache.frame == animState.frame;
             for (int slot = 0; slot < 4 && sameAnim; slot++) {
@@ -6487,7 +7085,10 @@ namespace dx {
             // Resolve cached actor lights on Core 1 (short refresh cadence near dynamic lights + O(1) live refresh of cached dynamic lights)
             Vector lightPos = actor::Location(actor);
             bool nearDyn = nearDynamicLight(lightPos);
-            uint64_t maxLightAge = nearDyn ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+            bool isStationaryLight = (actor::bStatic(actor) != 0) || (actor::Physics(actor) == 0);
+            uint64_t maxLightAge = nearDyn
+                ? (6u + (static_cast<uint64_t>(actor->handle) & 3u))
+                : (isStationaryLight ? 90u : 24u);
             bool lightCacheOk = cache.lightFrame != 0 && (sceneFrame - cache.lightFrame < maxLightAge) && (lightPos - cache.lightLoc).sizeSquared() < 48.0f * 48.0f;
             if (lightCacheOk) {
                 for (size_t li = 0; li < cache.lights.actors.size(); li++) {
@@ -6663,7 +7264,7 @@ namespace dx {
                     for (const EmittedGroup& g : cache.groups) {
                         if (g.staticVao && g.staticCount > 0) {
                             hasAnyStaticVao = true;
-                        } else if (!g.vertices.empty()) {
+                        } else if (!g.gpuVertices.empty()) {
                             hasAnyDynamic = true;
                         } else {
                             hasEmptyGroup = true;
@@ -6823,7 +7424,8 @@ namespace dx {
             if (!isIterActor && (a->isA(nameNavPoint) || a->isA(nameTriggers) || a->isA(nameKeypoint) || a->isA(nameInfo))) {
                 return;
             }
-            if (dt != 0 || isIterActor) {
+            bool isDecal = a->isA(nameDecal);
+            if (dt != 0 || isIterActor || isDecal) {
                 if (!vitaRenderableSet.insert(a).second) {
                     return;
                 }
@@ -7094,9 +7696,10 @@ namespace dx {
             cullActorsVita(actors, view, viewActor);
         }
         auto ta1 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+        bool deferPreposeJoin = false;
         if (profActors && !view.isPortal) {
             if (preculled) {
-                finishPreposeActorsVita();
+                deferPreposeJoin = true;
             } else {
                 vitaProf.actorDrawn += static_cast<int>(candidates.size());
                 preposeActorsVita(candidates, view);
@@ -7112,13 +7715,8 @@ namespace dx {
                 Vector ownerLoc = actor::Location(actor);
                 float ownerDistSq = (ownerLoc - view.location).sizeSquared();
                 bool closeFx = ownerDistSq < 400.0f * 400.0f;
-                int emittedParticles = 0;
-                const int maxParticles = isLaser ? 64 : (closeFx ? 24 : 14);
                 setActorOrder(actor, view);
                 iteratorHook(actor, [&](UObject* item) {
-                    if (emittedParticles >= maxParticles) {
-                        return;
-                    }
                     if (!closeFx && !isLaser) {
                         if (!inFrustum(view, actor::Location(item), actorRadius(item))) {
                             return;
@@ -7129,7 +7727,6 @@ namespace dx {
                     }
                     currentDistance = (actor::Location(item) - view.location).sizeSquared();
                     drawActor(item, view);
-                    emittedParticles++;
                 });
             }
         }
@@ -7196,15 +7793,18 @@ namespace dx {
         }
         std::vector<UObject*>& decals = scratchDecals;
         decals.clear();
+#ifdef __vita__
+        static std::vector<UObject*> deferredPreposed;
+        deferredPreposed.clear();
         for (UObject* actor : candidates) {
             if (actor->isA(nameDecal)) {
-#ifdef __vita__
-                if (!view.isPortal) {
+                if (!view.isPortal && view.recursion == 0) {
                     decals.push_back(actor);
                 }
-#else
-                decals.push_back(actor);
-#endif
+                continue;
+            }
+            if (deferPreposeJoin && actor::DrawType(actor) == DT_Mesh && (actor->isA(namePawn) || actor::AnimRate(actor) != 0.0f)) {
+                deferredPreposed.push_back(actor);
                 continue;
             }
             if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
@@ -7213,6 +7813,29 @@ namespace dx {
             setActorOrder(actor, view);
             drawActor(actor, view);
         }
+        if (deferPreposeJoin) {
+            finishPreposeActorsVita();
+            for (UObject* actor : deferredPreposed) {
+                if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
+                    actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+                }
+                setActorOrder(actor, view);
+                drawActor(actor, view);
+            }
+        }
+#else
+        for (UObject* actor : candidates) {
+            if (actor->isA(nameDecal)) {
+                decals.push_back(actor);
+                continue;
+            }
+            if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
+                actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+            }
+            setActorOrder(actor, view);
+            drawActor(actor, view);
+        }
+#endif
 #ifdef __vita__
         auto ta2 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 #endif
@@ -7220,13 +7843,40 @@ namespace dx {
         flushBatches(brushBatches);
 #ifdef __vita__
         uint64_t td0 = profActors ? sceKernelGetSystemTimeWide() : 0;
-#endif
-        for (UObject* actor : decals) {
-            drawDecal(actor, view);
+        if (!decals.empty()) {
+            for (VitaDecalBatch& b : vitaDecalBatches) {
+                b.verts.clear();
+            }
+            vitaBatchingDecals = true;
+            for (UObject* actor : decals) {
+                drawDecal(actor, view);
+            }
+            vitaBatchingDecals = false;
+            bool drewAny = false;
+            for (const VitaDecalBatch& b : vitaDecalBatches) {
+                if (b.verts.empty()) {
+                    continue;
+                }
+                if (!drewAny) {
+                    applyBlend(PF_Modulated, 0);
+                    device->setCulling(false);
+                    device->setDepthWrite(false);
+                    drewAny = true;
+                }
+                device->bindTexture(b.texId);
+                device->draw(b.verts, Primitive::Triangles);
+            }
+            if (drewAny) {
+                device->setDepthWrite(true);
+                device->setBlend(BlendMode::Opaque);
+            }
         }
-#ifdef __vita__
         if (td0) {
             vitaProf.drawDecalMs += static_cast<double>(sceKernelGetSystemTimeWide() - td0) * 0.001;
+        }
+#else
+        for (UObject* actor : decals) {
+            drawDecal(actor, view);
         }
 #endif
         device->setOcclusionSource(OcclusionSource::Mesh);
@@ -7475,12 +8125,13 @@ namespace dx {
                                         }
                                     }
                                     if (drawn) {
+                                        int32_t mirror = (flags & PF_Mirrored) ? self->levelData.nodeMirror[static_cast<size_t>(plane)] : -1;
                                         bool backdrop = (flags & PF_FakeBackdrop) && self->levelData.hasBackdrop;
-                                        bool occluder = backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
+                                        bool occluder = mirror >= 0 || backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
                                         const Vector& firstPt = model->points[static_cast<size_t>(model->verts[static_cast<size_t>(pn.vertPool)].vertex)];
-                                        bool tooFar = !backdrop && (firstPt - eye).sizeSquared() > 1200.0f * 1200.0f;
+                                        bool tooFar = !backdrop && mirror < 0 && (firstPt - eye).sizeSquared() > 1200.0f * 1200.0f;
                                         // Parent BSP node AABB already passed frustum + SpanBuffer test; skip per-polygon clip/project for far or non-occluder polys
-                                        if (!backdrop && (!occluder || tooFar || occPolys >= 128)) {
+                                        if (!backdrop && mirror < 0 && (!occluder || tooFar || occPolys >= 128)) {
                                             vis->nodes.push_back(plane);
                                             vis->nodeSurfs.push_back(pn.surf);
                                             vis->nodeSequence.push_back(sequence++);
@@ -7530,11 +8181,16 @@ namespace dx {
                                                     }
                                                     if (!(maxX < 0.0f || minX > static_cast<float>(spanW) || maxY < 0.0f || minY > static_cast<float>(spanH))) {
                                                         bool visible = true;
-                                                        if (backdrop) {
+                                                        if (mirror >= 0 || backdrop) {
                                                             st.scratchSpans.clear();
                                                             visible = st.spans.polygonVisible(screen, count, &st.scratchSpans);
                                                             if (visible) {
-                                                                vis->backdropSpans.insert(vis->backdropSpans.end(), st.scratchSpans.begin(), st.scratchSpans.end());
+                                                                if (mirror >= 0 && static_cast<size_t>(mirror) < vis->mirrorSpans.size()) {
+                                                                    auto& target = vis->mirrorSpans[static_cast<size_t>(mirror)];
+                                                                    target.insert(target.end(), st.scratchSpans.begin(), st.scratchSpans.end());
+                                                                } else if (backdrop) {
+                                                                    vis->backdropSpans.insert(vis->backdropSpans.end(), st.scratchSpans.begin(), st.scratchSpans.end());
+                                                                }
                                                             }
                                                         } else if (occPolys > 0) {
                                                             visible = st.spans.rectVisible(static_cast<int32_t>(std::floor(minX)) - 1, static_cast<int32_t>(std::floor(minY)) - 1, static_cast<int32_t>(std::ceil(maxX)) + 1, static_cast<int32_t>(std::ceil(maxY)) + 1);
@@ -8017,6 +8673,13 @@ namespace dx {
                         ++it;
                     }
                 }
+                for (auto it = decalCaches.begin(); it != decalCaches.end();) {
+                    if (!it->first || it->first->destroyed || (sceneFrame - it->second.lastFrame > 300)) {
+                        it = decalCaches.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 for (auto it = brushDrawCaches.begin(); it != brushDrawCaches.end();) {
                     if (!it->first || it->first->destroyed) {
                         it = brushDrawCaches.erase(it);
@@ -8028,12 +8691,14 @@ namespace dx {
             vitaProf.frames++;
             if (vitaProf.frames >= 60) {
                 double inv = 1.0 / static_cast<double>(vitaProf.frames);
-                vitaRenderLog("[SceneRenderer] avg(60f): lights=%.1fms vis=%.1fms sky=%.1fms(a=%d) world=%.1fms(g=%.1f) actors=%.1fms trans=%.1fms(s=%d i=%d fog=%.1f) (cull=%.1f setup=%.1f work=%.1f draw=%.1f[gpuS=%.1f mw=%.1f br=%.1f sp=%.1f] flush=%.1f[dec=%.1f] n=%d hit=%d miss=%d)\n",
+                vitaRenderLog("[SceneRenderer] avg(60f): lights=%.1fms vis=%.1fms sky=%.1fms(a=%d) world=%.1fms(g=%.1f) actors=%.1fms trans=%.1fms(s=%d i=%d fog=%.1f) (cull=%.1f setup=%.1f work=%.1f draw=%.1f[gpuS=%.1f mw=%.1f(h=%.1f m=%.1f max=%.1f:%s) br=%.1f sp=%.1f] flush=%.1f[dec=%.1f] n=%d hit=%d miss=%d)\n",
                     vitaProf.lightsMs * inv, vitaProf.visMs * inv, vitaProf.skyMs * inv, vitaProf.skyActorsCount / vitaProf.frames,
                     vitaProf.worldMs * inv, vitaProf.worldGatherMs * inv, vitaProf.actorsMs * inv, vitaProf.transMs * inv,
                     vitaProf.transSurfs / vitaProf.frames, vitaProf.transItems / vitaProf.frames, vitaProf.fogMs * inv,
                     vitaProf.actorCullMs * inv, vitaProf.preposeSetupMs * inv, vitaProf.preposeWorkMs * inv,
-                    vitaProf.actorDrawMs * inv, vitaProf.drawGpuStaticMs * inv, vitaProf.drawMeshWithMs * inv, vitaProf.drawBrushMs * inv, vitaProf.drawSpriteMs * inv,
+                    vitaProf.actorDrawMs * inv, vitaProf.drawGpuStaticMs * inv, vitaProf.drawMeshWithMs * inv,
+                    vitaProf.drawMeshWithHitMs * inv, vitaProf.drawMeshWithMissMs * inv, vitaProf.mwMaxSingleMs, vitaProf.mwMaxClass ? vitaProf.mwMaxClass : "",
+                    vitaProf.drawBrushMs * inv, vitaProf.drawSpriteMs * inv,
                     vitaProf.actorFlushMs * inv, vitaProf.drawDecalMs * inv,
                     vitaProf.actorDrawn / vitaProf.frames, vitaProf.meshFastHits / vitaProf.frames, vitaProf.meshMisses / vitaProf.frames);
                 vitaProf = {};

@@ -71,6 +71,7 @@ namespace dx::gxm {
     void* allocFrameVertices(size_t bytes);
     uint32_t* allocFrameIndices(uint32_t count);
     const uint32_t* identityIndexBuffer();
+    const void* zeroVertexStream();
 
     // Scene lifecycle (offscreen 640x368 vs display 960x544).
     void beginDisplayScene();

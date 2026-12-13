@@ -707,6 +707,60 @@ namespace dx {
         submitStreamDraw(gpuVerts, count, Primitive::Triangles);
     }
 
+    uint32_t GxmRenderDevice::createStaticGpuMesh(const std::vector<GpuMeshVertex>& vertices)
+    {
+        if (vertices.empty()) {
+            return 0;
+        }
+        size_t bytes = vertices.size() * sizeof(GpuMeshVertex);
+        void* mem = gxm::allocGpu(bytes, 16, true);
+        if (!mem) {
+            return 0;
+        }
+        std::memcpy(mem, vertices.data(), bytes);
+        uint32_t id = 0;
+        if (!freeStaticIds.empty()) {
+            id = freeStaticIds.back();
+            freeStaticIds.pop_back();
+        } else {
+            id = static_cast<uint32_t>(staticBuffers.size());
+            staticBuffers.push_back(StaticBuffer {});
+        }
+        staticBuffers[id].data = mem;
+        staticBuffers[id].vertexCount = static_cast<int32_t>(vertices.size());
+        staticBuffers[id].inUse = true;
+        return id;
+    }
+
+    void GxmRenderDevice::drawGpuMeshVertices(const GpuMeshVertex* gpuVerts, int32_t count)
+    {
+        if (!gpuVerts || count <= 0) {
+            return;
+        }
+        flushDrawState(Primitive::Triangles);
+        SceGxmContext* ctx = gxm::context();
+        const uint32_t* idIdx = gxm::identityIndexBuffer();
+        const void* zeroStream = gxm::zeroVertexStream();
+        constexpr int32_t maxChunk = 131070;
+        int32_t offset = 0;
+        while (offset < count) {
+            int32_t chunk = std::min(count - offset, maxChunk);
+            sceGxmSetVertexStream(ctx, 0, gpuVerts + offset);
+            sceGxmSetVertexStream(ctx, 1, zeroStream);
+            sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, idIdx, static_cast<unsigned int>(chunk));
+            offset += chunk;
+        }
+    }
+
+    void GxmRenderDevice::drawStaticGpuMesh(uint32_t geometry, int32_t count)
+    {
+        if (geometry == 0 || geometry >= staticBuffers.size() || !staticBuffers[geometry].inUse || count <= 0) {
+            return;
+        }
+        const auto* base = static_cast<const GpuMeshVertex*>(staticBuffers[geometry].data);
+        drawGpuMeshVertices(base, count);
+    }
+
     uint32_t GxmRenderDevice::createQuery() { return 0; }
     void GxmRenderDevice::deleteQuery(uint32_t) {}
     void GxmRenderDevice::beginQuery(uint32_t) {}

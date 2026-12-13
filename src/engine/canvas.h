@@ -39,6 +39,11 @@ namespace dx {
         }
         virtual void drawRect(float x, float y, float w, float h, LinearColor color, BlendStyle style) = 0;
         virtual void drawLine(float x1, float y1, float x2, float y2, LinearColor color) = 0;
+        virtual void beginHudRecord() {}
+        virtual void endHudRecord() {}
+        virtual bool hasHudSnapshot() const { return false; }
+        virtual void replayHudSnapshot() {}
+        virtual void clearHudSnapshot() {}
     };
 
     float textWidth(UFont* font, std::string_view text, float spacing);

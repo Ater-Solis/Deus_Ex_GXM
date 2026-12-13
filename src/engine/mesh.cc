@@ -420,8 +420,15 @@ namespace dx {
     void ULodMesh::lodTriangles(int32_t vertexSubset, bool morph, int32_t nonMorph, const std::vector<float>& alphas, std::vector<MeshTriangle>& result) const
     {
         result.clear();
-        std::vector<int32_t> pool(wedges.size(), -1);
-        std::vector<MeshWedge> resolved(wedges.size());
+        if (result.capacity() < faces.size()) {
+            result.reserve(faces.size());
+        }
+        thread_local std::vector<int32_t> pool;
+        thread_local std::vector<MeshWedge> resolved;
+        pool.assign(wedges.size(), -1);
+        if (resolved.size() < wedges.size()) {
+            resolved.resize(wedges.size());
+        }
         for (size_t f = 0; f < faces.size(); f++) {
             if (f < faceLevel.size() && faceLevel[f] > vertexSubset) {
                 continue;

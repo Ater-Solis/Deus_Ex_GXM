@@ -29,6 +29,18 @@ namespace dx {
         float fogB = 0;
     };
 
+    struct GpuMeshVertex {
+        float x = 0;
+        float y = 0;
+        float z = 0;
+        float nx = 0;
+        float ny = 0;
+        float nz = 0;
+        float u = 0;
+        float v = 0;
+    };
+    static_assert(sizeof(GpuMeshVertex) == 32, "GpuMeshVertex must be 32 bytes");
+
     struct DynamicLight {
         Vector location;
         float radius = 0;
@@ -152,6 +164,9 @@ namespace dx {
 #endif
 #ifdef DX_VITA_GXM
         virtual void drawGpuVertices(const GLVertex* gpuVerts, int32_t count) = 0;
+        virtual uint32_t createStaticGpuMesh(const std::vector<GpuMeshVertex>& vertices) = 0;
+        virtual void drawGpuMeshVertices(const GpuMeshVertex* gpuVerts, int32_t count) = 0;
+        virtual void drawStaticGpuMesh(uint32_t geometry, int32_t count) = 0;
 #endif
         virtual void bindTexture(uint32_t texture) = 0;
         virtual void bindLightmap(uint32_t texture) = 0;
