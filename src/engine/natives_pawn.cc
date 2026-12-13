@@ -1130,6 +1130,46 @@ namespace dx {
             return world().levelInfo ? levelinfo::NavigationPointList(world().levelInfo) : nullptr;
         }
 
+#ifdef __vita__
+        struct VitaNavEntry {
+            UObject* node = nullptr;
+            Vector loc {};
+            bool specialCost = false;
+        };
+        static ULevel* vitaNavLevel = nullptr;
+        static UObject* vitaNavHead = nullptr;
+        static std::vector<VitaNavEntry> vitaNavCache;
+
+        inline const std::vector<VitaNavEntry>& vitaNavigationNodes()
+        {
+            UObject* head = navigationList();
+            if (vitaNavLevel != world().level || vitaNavHead != head) {
+                vitaNavLevel = world().level;
+                vitaNavHead = head;
+                vitaNavCache.clear();
+                for (UObject* node = head; node; node = navigationpoint::nextNavigationPoint(node)) {
+                    vitaNavCache.push_back({ node, actor::Location(node), navigationpoint::bSpecialCost(node) != 0 });
+                }
+            }
+            return vitaNavCache;
+        }
+
+        static constexpr int32_t VitaLazySpecialCost = -2147483647;
+
+        inline int32_t resolveNodeCost(UObject* self, UObject* node)
+        {
+            int32_t c = navigationpoint::cost(node);
+            if (c == VitaLazySpecialCost) {
+                static const Name nameSpecialCost("SpecialCost");
+                vm::Call call(node, nameSpecialCost);
+                call.obj(self).run();
+                c = call.returnValue() ? *reinterpret_cast<int32_t*>(call.returnValue()) : 0;
+                navigationpoint::cost(node) = c;
+            }
+            return c;
+        }
+#endif
+
         void clearPath(UObject* self, UObject* node)
         {
             navigationpoint::visitedWeight(node) = 10000000;
@@ -1137,10 +1177,15 @@ namespace dx {
             navigationpoint::prevOrdered(node) = nullptr;
             navigationpoint::bEndPoint(node) = 0;
             if (navigationpoint::bSpecialCost(node)) {
+#ifdef __vita__
+                (void)self;
+                navigationpoint::cost(node) = VitaLazySpecialCost;
+#else
                 static const Name nameSpecialCost("SpecialCost");
                 vm::Call call(node, nameSpecialCost);
                 call.obj(self).run();
                 navigationpoint::cost(node) = call.returnValue() ? *reinterpret_cast<int32_t*>(call.returnValue()) : 0;
+#endif
             } else {
                 navigationpoint::cost(node) = navigationpoint::ExtraCost(node);
             }
@@ -1148,9 +1193,21 @@ namespace dx {
 
         void clearPaths(UObject* self)
         {
+#ifdef __vita__
+            for (const VitaNavEntry& e : vitaNavigationNodes()) {
+                UObject* node = e.node;
+                navigationpoint::visitedWeight(node) = 10000000;
+                navigationpoint::nextOrdered(node) = nullptr;
+                navigationpoint::prevOrdered(node) = nullptr;
+                navigationpoint::bEndPoint(node) = 0;
+                navigationpoint::cost(node) = e.specialCost ? VitaLazySpecialCost : navigationpoint::ExtraCost(node);
+            }
+            (void)self;
+#else
             for (UObject* node = navigationList(); node; node = navigationpoint::nextNavigationPoint(node)) {
                 clearPath(self, node);
             }
+#endif
         }
 
         void findVisiblePaths(SortedPathList& endPoints, UObject* self, const Vector& destination, SortedPathList& destPoints, bool clear, int& startAnchor, int& endAnchor)
@@ -1170,6 +1227,31 @@ namespace dx {
                     endPoints.numPoints = 1;
                 }
             }
+#ifdef __vita__
+            const Vector selfLoc = actor::Location(self);
+            for (const VitaNavEntry& e : vitaNavigationNodes()) {
+                UObject* node = e.node;
+                if (clear) {
+                    navigationpoint::visitedWeight(node) = 10000000;
+                    navigationpoint::nextOrdered(node) = nullptr;
+                    navigationpoint::prevOrdered(node) = nullptr;
+                    navigationpoint::bEndPoint(node) = 0;
+                    navigationpoint::cost(node) = e.specialCost ? VitaLazySpecialCost : navigationpoint::ExtraCost(node);
+                }
+                if (!startAnchor) {
+                    int32_t distance = truncate(squared(selfLoc, e.loc));
+                    if (distance < 640000) {
+                        endPoints.addPath(node, distance);
+                    }
+                }
+                if (!endAnchor) {
+                    int32_t distance = truncate(squared(destination, e.loc));
+                    if (distance < 640000) {
+                        destPoints.addPath(node, distance);
+                    }
+                }
+            }
+#else
             for (UObject* node = navigationList(); node; node = navigationpoint::nextNavigationPoint(node)) {
                 if (clear) {
                     clearPath(self, node);
@@ -1187,6 +1269,7 @@ namespace dx {
                     }
                 }
             }
+#endif
         }
 
         bool findEndPoint(SortedPathList& list, UObject* self, int& startAnchor)
@@ -1309,7 +1392,11 @@ namespace dx {
                             continue;
                         }
                         UObject* node = spec->start;
+#ifdef __vita__
+                        int32_t newVisit = spec->distance + resolveNodeCost(self, node) + navigationpoint::visitedWeight(current) + (navigationpoint::bEndPoint(node) ? navigationpoint::bestPathWeight(node) : 0);
+#else
                         int32_t newVisit = spec->distance + navigationpoint::cost(node) + navigationpoint::visitedWeight(current) + (navigationpoint::bEndPoint(node) ? navigationpoint::bestPathWeight(node) : 0);
+#endif
                         if (navigationpoint::visitedWeight(node) <= newVisit) {
                             continue;
                         }
@@ -1398,28 +1485,49 @@ namespace dx {
             UObject* pawn = nullptr;
             UObject* goal = nullptr;
             uint64_t frame = 0;
+            uint64_t failCountFrame = 0;
+            uint8_t failsThisFrame = 0;
             Vector loc {};
+            Vector dest {};
         };
         static VitaPathFailSlot vitaFindPathFail[64];
         static VitaPathFailSlot vitaRandDestFail[64];
 
-        inline bool vitaPathFailRecent(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc)
+        inline bool vitaPathFailRecent(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc, const Vector& dest)
         {
             const VitaPathFailSlot& s = table[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
             uint64_t f = world().frame;
-            return s.level == world().level && s.pawn == self && s.goal == goal
+            if (s.level != world().level || s.pawn != self) {
+                return false;
+            }
+            // Prevent a single pawn from running > 2 failed full pathfinds inside the exact same frame
+            if (s.failCountFrame == f && s.failsThisFrame >= 2) {
+                return true;
+            }
+            return s.goal == goal
                 && f >= s.frame && (f - s.frame) < 5u
-                && (loc - s.loc).sizeSquared() < 16.0f * 16.0f;
+                && (loc - s.loc).sizeSquared() < 16.0f * 16.0f
+                && (dest - s.dest).sizeSquared() < 32.0f * 32.0f;
         }
 
-        inline void vitaPathFailRecord(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc)
+        inline void vitaPathFailRecord(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc, const Vector& dest)
         {
             VitaPathFailSlot& s = table[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            uint64_t f = world().frame;
+            if (s.level == world().level && s.pawn == self && s.failCountFrame == f) {
+                if (s.failsThisFrame < 255) {
+                    s.failsThisFrame++;
+                }
+            } else {
+                s.failCountFrame = f;
+                s.failsThisFrame = 1;
+            }
             s.level = world().level;
             s.pawn = self;
             s.goal = goal;
-            s.frame = world().frame;
+            s.frame = f;
             s.loc = loc;
+            s.dest = dest;
         }
 #endif
 
@@ -1431,7 +1539,7 @@ namespace dx {
             }
             Vector real = actor::Location(self);
 #ifdef __vita__
-            if (vitaPathFailRecent(vitaFindPathFail, self, nullptr, real)) {
+            if (vitaPathFailRecent(vitaFindPathFail, self, nullptr, real, destination)) {
                 return false;
             }
 #endif
@@ -1446,7 +1554,7 @@ namespace dx {
             if (!startAnchor && !findEndPoint(endPoints, self, startAnchor)) {
                 moveBack(self, real);
 #ifdef __vita__
-                vitaPathFailRecord(vitaFindPathFail, self, nullptr, real);
+                vitaPathFailRecord(vitaFindPathFail, self, nullptr, real, destination);
 #endif
                 return false;
             }
@@ -1466,7 +1574,7 @@ namespace dx {
                     UObject* node = destPoints.path[static_cast<size_t>(j)];
                     if (world().fastLineCheck(destination, actor::Location(node))) {
 #ifdef __vita__
-                        if (tested >= 4) {
+                        if (tested >= 8) {
                             break;
                         }
                         tested++;
@@ -1495,7 +1603,7 @@ namespace dx {
             }
             moveBack(self, real);
 #ifdef __vita__
-            vitaPathFailRecord(vitaFindPathFail, self, nullptr, real);
+            vitaPathFailRecord(vitaFindPathFail, self, nullptr, real, destination);
 #endif
             return false;
         }
@@ -1512,8 +1620,9 @@ namespace dx {
                 return findPathTo(self, destination, singlePath, bestPath, clear);
             }
             Vector real = actor::Location(self);
+            Vector goalLoc = actor::Location(goal);
 #ifdef __vita__
-            if (vitaPathFailRecent(vitaFindPathFail, self, goal, real)) {
+            if (vitaPathFailRecent(vitaFindPathFail, self, goal, real, goalLoc)) {
                 return false;
             }
 #endif
@@ -1528,19 +1637,19 @@ namespace dx {
                 destPoints.dist[0] = 0;
                 destPoints.numPoints = 1;
             }
-            findVisiblePaths(endPoints, self, actor::Location(goal), destPoints, clear, startAnchor, endAnchor);
+            findVisiblePaths(endPoints, self, goalLoc, destPoints, clear, startAnchor, endAnchor);
             if (endPoints.numPoints == 0 || destPoints.numPoints == 0) {
                 return false;
             }
             if (!startAnchor && !findEndPoint(endPoints, self, startAnchor)) {
                 moveBack(self, real);
 #ifdef __vita__
-                vitaPathFailRecord(vitaFindPathFail, self, nullptr, real);
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real, goalLoc);
 #endif
                 return false;
             }
             if (startAnchor) {
-                if ((navigationGoal && canMoveTo(self, endPoints.path[0], goal)) || checkAnchorPath(endPoints, self, actor::Location(goal))) {
+                if ((navigationGoal && canMoveTo(self, endPoints.path[0], goal)) || checkAnchorPath(endPoints, self, goalLoc)) {
                     bestPath = navigationGoal ? goal : endPoints.path[0];
                     moveBack(self, real);
                     return true;
@@ -1553,9 +1662,9 @@ namespace dx {
 #endif
                 for (int32_t j = 0; j < destPoints.numPoints; j++) {
                     UObject* node = destPoints.path[static_cast<size_t>(j)];
-                    if (world().fastLineCheck(actor::Location(goal), actor::Location(node))) {
+                    if (world().fastLineCheck(goalLoc, actor::Location(node))) {
 #ifdef __vita__
-                        if (tested >= 4) {
+                        if (tested >= 8) {
                             break;
                         }
                         tested++;
@@ -1585,7 +1694,7 @@ namespace dx {
                 }
                 moveBack(self, real);
 #ifdef __vita__
-                vitaPathFailRecord(vitaFindPathFail, self, goal, real);
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real, goalLoc);
 #endif
                 return false;
             }
@@ -1594,7 +1703,7 @@ namespace dx {
             if (!endAnchor && !findEndPoint(destPoints, self, endAnchor)) {
                 moveBack(self, real);
 #ifdef __vita__
-                vitaPathFailRecord(vitaFindPathFail, self, goal, real);
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real, goalLoc);
 #endif
                 return false;
             }
@@ -1603,7 +1712,7 @@ namespace dx {
             if (!breadthPathFrom(self, endPoints.path[0], result, singlePath, calcMoveFlags(self))) {
                 moveBack(self, real);
 #ifdef __vita__
-                vitaPathFailRecord(vitaFindPathFail, self, goal, real);
+                vitaPathFailRecord(vitaFindPathFail, self, goal, real, goalLoc);
 #endif
                 return false;
             }
@@ -1999,7 +2108,7 @@ namespace dx {
             }
             Vector best = actor::Location(self);
 #ifdef __vita__
-            if (vitaPathFailRecent(vitaRandDestFail, self, nullptr, best)) {
+            if (vitaPathFailRecent(vitaRandDestFail, self, nullptr, best, best)) {
                 *destination = best;
                 vm::retBool(result, false);
                 return;
@@ -2021,7 +2130,8 @@ namespace dx {
             }
 #ifdef __vita__
             if (!found) {
-                vitaPathFailRecord(vitaRandDestFail, self, nullptr, actor::Location(self));
+                Vector curLoc = actor::Location(self);
+                vitaPathFailRecord(vitaRandDestFail, self, nullptr, curLoc, curLoc);
             }
 #endif
             *destination = best;
@@ -2423,7 +2533,11 @@ namespace dx {
                         continue;
                     }
                     UObject* node = spec->end;
+#ifdef __vita__
+                    int32_t newVisit = spec->distance + resolveNodeCost(self, node) + navigationpoint::visitedWeight(current);
+#else
                     int32_t newVisit = spec->distance + navigationpoint::cost(node) + navigationpoint::visitedWeight(current);
+#endif
                     if (navigationpoint::visitedWeight(node) <= newVisit) {
                         continue;
                     }

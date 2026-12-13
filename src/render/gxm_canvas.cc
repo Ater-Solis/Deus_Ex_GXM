@@ -238,6 +238,80 @@ namespace dx {
         fill(dst[5], x, y + h, u0, v1);
     }
 
+    void GxmCanvas::drawTileShadowed(UTexture* texture, float x, float y, float w, float h, float u, float v, float ul, float vl, LinearColor color, BlendStyle style, float shadowOffset)
+    {
+        if (style != BlendStyle::Masked) {
+            drawTile(texture, x + shadowOffset, y + shadowOffset, w, h, u, v, ul, vl, { 0.0f, 0.0f, 0.0f, 1.0f }, BlendStyle::Masked, false);
+            drawTile(texture, x, y, w, h, u, v, ul, vl, color, style, false);
+            return;
+        }
+        uint32_t id = textures.white();
+        float texWidth = 1.0f;
+        float texHeight = 1.0f;
+        bool masked = false;
+        if (texture) {
+            size_t slot = ((reinterpret_cast<uintptr_t>(texture) >> 4) ^ 17u) & (TexCacheSize - 1);
+            TexCacheEntry& entry = texCache[slot];
+            if (entry.tex == texture && entry.reqMasked) {
+                id = entry.id;
+                texWidth = entry.w;
+                texHeight = entry.h;
+                masked = entry.masked;
+            } else {
+                UTexture* frame = textures.animated(texture);
+                const GLTextureInfo* info = textures.getMasked(frame);
+                if (!info) {
+                    return;
+                }
+                id = info->id;
+                texWidth = static_cast<float>(info->width);
+                texHeight = static_cast<float>(info->height);
+                masked = info->masked;
+                entry.tex = texture;
+                entry.reqMasked = true;
+                entry.id = id;
+                entry.w = texWidth;
+                entry.h = texHeight;
+                entry.masked = masked;
+            }
+        }
+        float x0 = std::min(x, x + w);
+        float y0 = std::min(y, y + h);
+        float x1 = std::max(x, x + w) + shadowOffset;
+        float y1 = std::max(y, y + h) + shadowOffset;
+        BatchBucket& bucket = acquireBucket(id, BlendStyle::Masked, masked, Primitive::Triangles, x0, y0, x1, y1);
+        float invW = 1.0f / texWidth;
+        float invH = 1.0f / texHeight;
+        float u0 = u * invW;
+        float v0 = v * invH;
+        float u1 = (u + ul) * invW;
+        float v1 = (v + vl) * invH;
+        size_t base = bucket.verts.size();
+        bucket.verts.resize(base + 12);
+        GLVertex* dst = bucket.verts.data() + base;
+        auto fillCol = [](GLVertex& vert, float vx, float vy, float vu, float vv, const LinearColor& c) {
+            vert.x = vx; vert.y = vy;
+            vert.u = vu; vert.v = vv;
+            vert.r = c.r; vert.g = c.g; vert.b = c.b; vert.a = c.a;
+        };
+        const LinearColor shadowCol { 0.0f, 0.0f, 0.0f, 1.0f };
+        float sx = x + shadowOffset;
+        float sy = y + shadowOffset;
+        fillCol(dst[0], sx, sy, u0, v0, shadowCol);
+        fillCol(dst[1], sx + w, sy, u1, v0, shadowCol);
+        fillCol(dst[2], sx + w, sy + h, u1, v1, shadowCol);
+        dst[3] = dst[0];
+        dst[4] = dst[2];
+        fillCol(dst[5], sx, sy + h, u0, v1, shadowCol);
+
+        fillCol(dst[6], x, y, u0, v0, color);
+        fillCol(dst[7], x + w, y, u1, v0, color);
+        fillCol(dst[8], x + w, y + h, u1, v1, color);
+        dst[9] = dst[6];
+        dst[10] = dst[8];
+        fillCol(dst[11], x, y + h, u0, v1, color);
+    }
+
     void GxmCanvas::drawRect(float x, float y, float w, float h, LinearColor color, BlendStyle style)
     {
         drawTile(nullptr, x, y, w, h, 0, 0, 1, 1, color, style == BlendStyle::Masked ? BlendStyle::Normal : style, false);

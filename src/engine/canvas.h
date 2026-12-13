@@ -32,6 +32,11 @@ namespace dx {
         virtual void setClip(float x, float y, float w, float h) = 0;
         virtual void clearClip() = 0;
         virtual void drawTile(UTexture* texture, float x, float y, float w, float h, float u, float v, float ul, float vl, LinearColor color, BlendStyle style, bool smooth) = 0;
+        virtual void drawTileShadowed(UTexture* texture, float x, float y, float w, float h, float u, float v, float ul, float vl, LinearColor color, BlendStyle style, float shadowOffset)
+        {
+            drawTile(texture, x + shadowOffset, y + shadowOffset, w, h, u, v, ul, vl, { 0.0f, 0.0f, 0.0f, 1.0f }, BlendStyle::Masked, false);
+            drawTile(texture, x, y, w, h, u, v, ul, vl, color, style, false);
+        }
         virtual void drawRect(float x, float y, float w, float h, LinearColor color, BlendStyle style) = 0;
         virtual void drawLine(float x1, float y1, float x2, float y2, LinearColor color) = 0;
     };

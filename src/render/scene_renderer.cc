@@ -3757,6 +3757,7 @@ namespace dx {
             }
         }
         if (hadVbo) {
+            cache.groups.clear();
             cache.cacheable = false;
         }
         cache.staticHits = 0;
@@ -3764,7 +3765,11 @@ namespace dx {
 
     bool SceneRenderer::drawMeshGpuStatic(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, const MeshAnimState& animState, bool doLod, int32_t vertexSubset, int32_t modelVerts)
     {
-        if ((view.fog && !volumetrics.empty())
+        bool skipFogBailout = (actor::bUnlit(actor) != 0)
+            || (actor::Style(actor) == STY_Translucent)
+            || (actor::Style(actor) == STY_Modulated)
+            || (mesh->frameVerts <= 64);
+        if ((!skipFogBailout && view.fog && !volumetrics.empty())
             || (renderMode != RenderMode::Textured && renderMode != RenderMode::Unlit && renderMode != RenderMode::LightingOnly)) {
             return false;
         }
@@ -6652,14 +6657,19 @@ namespace dx {
                     }
                 }
                 if (sameGroups) {
-                    bool allStaticVao = true;
+                    bool hasAnyStaticVao = false;
+                    bool hasAnyDynamic = false;
+                    bool hasEmptyGroup = false;
                     for (const EmittedGroup& g : cache.groups) {
-                        if (!g.staticVao && !g.vertices.empty()) {
-                            allStaticVao = false;
-                            break;
+                        if (g.staticVao && g.staticCount > 0) {
+                            hasAnyStaticVao = true;
+                        } else if (!g.vertices.empty()) {
+                            hasAnyDynamic = true;
+                        } else {
+                            hasEmptyGroup = true;
                         }
                     }
-                    if (allStaticVao) {
+                    if (hasAnyStaticVao && !hasAnyDynamic && !hasEmptyGroup) {
                         cache.transform = transform;
                         cache.gpuUniforms = u;
                         cache.actorFlags = actorFlags;
@@ -6690,7 +6700,11 @@ namespace dx {
                         jobs.pop_back();
                         continue;
                     }
-                    job.skipEmit = true;
+                    if (hasAnyDynamic && !hasEmptyGroup) {
+                        job.skipEmit = true;
+                    } else {
+                        releaseMeshCacheVbos(cache);
+                    }
                 } else {
                     releaseMeshCacheVbos(cache);
                 }

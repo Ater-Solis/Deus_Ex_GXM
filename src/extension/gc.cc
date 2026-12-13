@@ -612,7 +612,7 @@ namespace dx::extension {
         BlendStyle style = textStyle();
         if (glyph.texture && glyph.width > 0 && glyph.height > 0) {
 #ifdef __vita__
-            if (static_cast<int>(color.r) * 3 + static_cast<int>(color.g) * 6 + static_cast<int>(color.b) >= 600) {
+            if (gc::bTextTranslucent(this) && static_cast<int>(color.r) * 3 + static_cast<int>(color.g) * 6 + static_cast<int>(color.b) >= 600) {
                 drawTile(glyph.texture, std::trunc(x + 0.1f) + 1.0f, std::trunc(y + 0.1f) + 1.0f, glyph.width, glyph.height, glyph.u, glyph.v, glyph.width, glyph.height, Color{ 0, 0, 0, 255 }, BlendStyle::Masked, false);
             }
 #endif
@@ -705,53 +705,9 @@ namespace dx::extension {
                         } else if (halign == HALIGN_Right) {
                             x += destWidth - lineWidth;
                         }
-                        float startX = x;
 #ifdef __vita__
-                        bool drawShadow = (static_cast<int>(context.textColor.r) * 3 + static_cast<int>(context.textColor.g) * 6 + static_cast<int>(context.textColor.b)) >= 600;
-                        if (drawShadow) {
-                            const LinearColor shadowLinear = { 0.0f, 0.0f, 0.0f, 1.0f };
-                            float sx = startX;
-                            for (size_t i = 0; i < count; i++) {
-                                const Glyph& g = glyphs[i];
-                                if (g.texture && g.width > 0 && g.height > 0) {
-                                    if (!g.texture->loaded) {
-                                        objects::ensureLoaded(g.texture);
-                                    }
-                                    float gx = std::trunc(sx + 0.1f) + 1.0f;
-                                    float gy = std::trunc(y + 0.1f) + 1.0f;
-                                    float left = gx;
-                                    float top = gy;
-                                    float right = gx + g.width;
-                                    float bottom = gy + g.height;
-                                    float su = g.u;
-                                    float sv = g.v;
-                                    if (left < pixelClipLeft) {
-                                        su += (pixelClipLeft - left);
-                                        left = pixelClipLeft;
-                                    }
-                                    if (top < pixelClipTop) {
-                                        sv += (pixelClipTop - top);
-                                        top = pixelClipTop;
-                                    }
-                                    if (right > clipRight) {
-                                        right = clipRight;
-                                    }
-                                    if (bottom > clipBottom) {
-                                        bottom = clipBottom;
-                                    }
-                                    left = std::floor(left);
-                                    top = std::floor(top);
-                                    right = std::floor(right);
-                                    bottom = std::floor(bottom);
-                                    if (right > left && bottom > top) {
-                                        canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, shadowLinear, BlendStyle::Masked, false);
-                                    }
-                                }
-                                sx += g.width;
-                            }
-                        }
+                        bool drawShadow = gc::bTextTranslucent(this) && (static_cast<int>(context.textColor.r) * 3 + static_cast<int>(context.textColor.g) * 6 + static_cast<int>(context.textColor.b)) >= 600;
 #endif
-                        x = startX;
                         for (size_t i = 0; i < count; i++) {
                             const Glyph& g = glyphs[i];
                             if (g.texture && g.width > 0 && g.height > 0) {
@@ -785,7 +741,15 @@ namespace dx::extension {
                                 right = std::floor(right);
                                 bottom = std::floor(bottom);
                                 if (right > left && bottom > top) {
+#ifdef __vita__
+                                    if (drawShadow) {
+                                        canvas->drawTileShadowed(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, baseLinear, style, scale);
+                                    } else {
+                                        canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, baseLinear, style, false);
+                                    }
+#else
                                     canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, baseLinear, style, false);
+#endif
                                 }
                             }
                             x += g.width;
@@ -867,33 +831,20 @@ namespace dx::extension {
                                 const Color& col = state.useColor ? state.color : context.textColor;
                                 LinearColor lc = state.useColor ? toLinear(state.color) : baseLinear;
 #ifdef __vita__
-                                if (static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
-                                    float sLeft = std::floor(gx + 1.0f);
-                                    float sTop = std::floor(gy + 1.0f);
-                                    float sRight = std::floor(std::min(gx + 1.0f + g.width, clipRight));
-                                    float sBottom = std::floor(std::min(gy + 1.0f + g.height, clipBottom));
-                                    float sSu = g.u;
-                                    float sSv = g.v;
-                                    if (sLeft < pixelClipLeft) {
-                                        sSu += (pixelClipLeft - sLeft);
-                                        sLeft = pixelClipLeft;
-                                    }
-                                    if (sTop < pixelClipTop) {
-                                        sSv += (pixelClipTop - sTop);
-                                        sTop = pixelClipTop;
-                                    }
-                                    if (sRight > sLeft && sBottom > sTop) {
-                                        canvas->drawTile(g.texture, sLeft * scale, sTop * scale, (sRight - sLeft) * scale, (sBottom - sTop) * scale, sSu, sSv, sRight - sLeft, sBottom - sTop, LinearColor{ 0.0f, 0.0f, 0.0f, 1.0f }, BlendStyle::Masked, false);
-                                    }
+                                if (gc::bTextTranslucent(this) && static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
+                                    canvas->drawTileShadowed(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, lc, style, scale);
+                                } else {
+                                    canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, lc, style, false);
                                 }
-#endif
+#else
                                 (void)col;
                                 canvas->drawTile(g.texture, left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, su, sv, right - left, bottom - top, lc, style, false);
+#endif
                             }
                         } else {
                             const Color& col = state.useColor ? state.color : context.textColor;
 #ifdef __vita__
-                            if (static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
+                            if (gc::bTextTranslucent(this) && static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b) >= 600) {
                                 drawTile(g.texture, std::trunc(x + 0.1f) + 1.0f, std::trunc(y + 0.1f) + 1.0f, g.width, g.height, g.u, g.v, g.width, g.height, Color{ 0, 0, 0, 255 }, BlendStyle::Masked, false);
                             }
 #endif

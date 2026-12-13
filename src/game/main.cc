@@ -145,10 +145,10 @@ namespace {
         if (highPerf) {
             scePowerSetArmClockFrequency(444);
             scePowerSetBusClockFrequency(222);
-            scePowerSetGpuClockFrequency(222);
-            scePowerSetGpuXbarClockFrequency(166);
+            scePowerSetGpuClockFrequency(166);
+            scePowerSetGpuXbarClockFrequency(111);
             vitaHighPerfClock = true;
-            vitaLog("[POWER] Clock -> 444MHz CPU / 222MHz GPU (%s)\n", reason);
+            vitaLog("[POWER] Clock -> 444MHz CPU / 166MHz GPU (%s)\n", reason);
         } else {
             scePowerSetArmClockFrequency(333);
             scePowerSetBusClockFrequency(166);
