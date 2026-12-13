@@ -227,17 +227,25 @@ namespace dx {
             uint8_t* memory = call.parameter(2);
             if (memory && function->params.size() > 2 && function->params[2]->structType) {
                 UStruct* layout = function->params[2]->structType;
-                auto set = [&](const char* field, auto value) {
-                    UProperty* property = layout->findProperty(Name(field));
-                    if (property) {
-                        *reinterpret_cast<decltype(value)*>(memory + property->offset) = value;
-                    }
-                };
-                set("BestActor", params.bestActor);
-                set("Score", params.score);
-                set("Visibility", params.visibility);
-                set("Volume", params.volume);
-                set("Smell", params.smell);
+                static UStruct* cachedLayout = nullptr;
+                static int32_t offBestActor = -1, offScore = -1, offVis = -1, offVol = -1, offSmell = -1;
+                if (__builtin_expect(layout != cachedLayout, 0)) {
+                    cachedLayout = layout;
+                    auto findOff = [&](const char* f) -> int32_t {
+                        UProperty* p = layout->findProperty(Name(f));
+                        return p ? static_cast<int32_t>(p->offset) : -1;
+                    };
+                    offBestActor = findOff("BestActor");
+                    offScore = findOff("Score");
+                    offVis = findOff("Visibility");
+                    offVol = findOff("Volume");
+                    offSmell = findOff("Smell");
+                }
+                if (offBestActor >= 0) *reinterpret_cast<UObject**>(memory + offBestActor) = params.bestActor;
+                if (offScore >= 0) *reinterpret_cast<float*>(memory + offScore) = params.score;
+                if (offVis >= 0) *reinterpret_cast<float*>(memory + offVis) = params.visibility;
+                if (offVol >= 0) *reinterpret_cast<float*>(memory + offVol) = params.volume;
+                if (offSmell >= 0) *reinterpret_cast<float*>(memory + offSmell) = params.smell;
             }
             call.run();
         }
@@ -488,27 +496,7 @@ namespace dx {
 
         bool aiLineClear(UObject* viewer, UObject* target, const Vector& end, const Vector& start)
         {
-            std::vector<CheckResult> hits = world().multiLineCheck(start, end, {}, nullptr, TRACE_AllColliding, 0x04);
-            for (const CheckResult& hit : hits) {
-                UObject* hitActor = hit.actor;
-                bool owned = false;
-                for (UObject* a = viewer; a; a = actor::Owner(a)) {
-                    if (hitActor == a) {
-                        owned = true;
-                        break;
-                    }
-                }
-                if (owned || hitActor == target) {
-                    continue;
-                }
-                if (hitActor == world().levelInfo) {
-                    return false;
-                }
-                if (actor::bBlockSight(hitActor) && !actor::bHidden(hitActor)) {
-                    return false;
-                }
-            }
-            return true;
+            return world().sightLineCheck(start, end, viewer, target);
         }
     }
 
@@ -535,10 +523,7 @@ namespace dx {
         visibility = static_cast<float>(static_cast<double>(visibility) * size * 64.0);
         if (checkDirection && visibility > 0.0f) {
             float horizontalFov = pawn::AIHorizontalFov(self);
-            float aspect = pawn::AspectRatio(self);
-            float verticalFov = aspect > 0.0f ? horizontalFov / aspect : 0.0f;
             float horizontalBlur = static_cast<float>(std::atan(std::sqrt(radiusSquared / distanceSquared)) * 114.59155902616465);
-            float verticalBlur = static_cast<float>(std::atan(std::sqrt(heightSquared / distanceSquared)) * 114.59155902616465);
             Rotator base = actor::Rotation(self);
             if (engineClasses().playerPawn && self->isA(engineClasses().playerPawn)) {
                 base = pawn::ViewRotation(self);
@@ -548,10 +533,19 @@ namespace dx {
             Vector local = transformVector(rotationAxes(viewRotation), dir);
             Rotator angles = vectorRotation(local);
             float horizontal = fovFactor(static_cast<float>(static_cast<double>(angles.yaw) * 360.0 * (1.0 / 65536.0)), horizontalFov, horizontalBlur);
+            if (horizontal <= 0.0f) {
+                return 0.0f;
+            }
             visibility *= horizontal;
+            float aspect = pawn::AspectRatio(self);
+            float verticalFov = aspect > 0.0f ? horizontalFov / aspect : 0.0f;
+            float verticalBlur = static_cast<float>(std::atan(std::sqrt(heightSquared / distanceSquared)) * 114.59155902616465);
             float vertical = fovFactor(static_cast<float>(static_cast<double>(angles.pitch) * 360.0 * (1.0 / 65536.0)), verticalFov, verticalBlur);
             if (distanceSquared < 22500.0 && vertical < 0.75f) {
                 vertical = 0.75f;
+            }
+            if (vertical <= 0.0f) {
+                return 0.0f;
             }
             visibility *= vertical;
         }

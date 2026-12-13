@@ -866,11 +866,119 @@ namespace dx {
     {
         hit = CheckResult();
         hit.location = end;
-        std::vector<CheckResult> hits = multiLineCheck(start, end, extent, source, flags);
-        if (hits.empty()) {
+        bool hasHit = false;
+        CheckResult bspHit;
+        bool hasBspHit = false;
+        Vector actorEnd = end;
+        float dilation = 1.0f;
+        bool onlyMovers = false;
+        if (flags & (TRACE_Level | TRACE_LevelGeometry)) {
+            if (bspLineCheck(bspHit, start, end, extent, 0)) {
+                float distance = (bspHit.location - start).size();
+                if (distance > 0) {
+                    dilation = std::min(1.0f, bspHit.time * (distance + 5.0f) / distance);
+                }
+                actorEnd = start + (end - start) * dilation;
+                onlyMovers = bspHit.time < 0.01f;
+                hit = bspHit;
+                hasHit = true;
+                hasBspHit = true;
+            }
+        }
+        if (flags & (TRACE_Pawns | TRACE_Movers | TRACE_Others | TRACE_OnlyProjActor | TRACE_Blocking)) {
+            Vector boxMin { std::min(start.x, actorEnd.x) - extent.x, std::min(start.y, actorEnd.y) - extent.y, std::min(start.z, actorEnd.z) - extent.z };
+            Vector boxMax { std::max(start.x, actorEnd.x) + extent.x, std::max(start.y, actorEnd.y) + extent.y, std::max(start.z, actorEnd.z) + extent.z };
+            for (UObject* other : collisionHash.query(boxMin, boxMax)) {
+                if (!other || other->destroyed || !actor::bCollideActors(other)) {
+                    continue;
+                }
+                if (onlyMovers && !isMover(other)) {
+                    continue;
+                }
+                bool brush = isBrush(other);
+                if (!brush) {
+                    Vector location = actor::Location(other);
+                    float radius = actor::CollisionRadius(other);
+                    float height = actor::CollisionHeight(other);
+                    if (location.x + radius < boxMin.x || location.x - radius > boxMax.x || location.y + radius < boxMin.y || location.y - radius > boxMax.y || location.z + height < boxMin.z || location.z - height > boxMax.z) {
+                        continue;
+                    }
+                }
+                if (!actorCollides(other, source, flags)) {
+                    continue;
+                }
+                float time = 1;
+                Vector normal;
+                bool collided = false;
+                int32_t node = -1;
+                if (brush) {
+                    collided = brushTrace(other, start, actorEnd, extent, time, normal, &node);
+                } else {
+                    collided = cylinderTrace(other, start, actorEnd, extent, time, normal);
+                }
+                if (collided) {
+                    CheckResult cand;
+                    cand.actor = other;
+                    cand.time = time * dilation;
+                    cand.normal = normal;
+                    cand.location = start + (actorEnd - start) * time;
+                    cand.item = node;
+                    if (hasBspHit && bspHit.actor == levelInfo && isMover(other) && (cand.normal - bspHit.normal).sizeSquared() < 1e-6f && (cand.location - bspHit.location).sizeSquared() < 4.0f) {
+                        Vector direction = (actorEnd - start).normal();
+                        cand.location = bspHit.location - direction * 2.0f;
+                        cand.time = (cand.location - start).size() / (end - start).size();
+                    }
+                    if (!hasHit || cand.time < hit.time) {
+                        hit = cand;
+                        hasHit = true;
+                    }
+                }
+            }
+        }
+        return hasHit;
+    }
+
+    bool World::sightLineCheck(const Vector& start, const Vector& end, UObject* viewer, UObject* target)
+    {
+        CheckResult bspHit;
+        if (bspLineCheck(bspHit, start, end, {}, 0x04)) {
             return false;
         }
-        hit = hits.front();
+        Vector boxMin { std::min(start.x, end.x), std::min(start.y, end.y), std::min(start.z, end.z) };
+        Vector boxMax { std::max(start.x, end.x), std::max(start.y, end.y), std::max(start.z, end.z) };
+        for (UObject* other : collisionHash.query(boxMin, boxMax)) {
+            if (!other || other->destroyed || other == target || !actor::bCollideActors(other) || !actor::bBlockSight(other) || actor::bHidden(other)) {
+                continue;
+            }
+            bool owned = false;
+            for (UObject* a = viewer; a; a = actor::Owner(a)) {
+                if (other == a) {
+                    owned = true;
+                    break;
+                }
+            }
+            if (owned) {
+                continue;
+            }
+            bool brush = isBrush(other);
+            if (!brush) {
+                Vector location = actor::Location(other);
+                float radius = actor::CollisionRadius(other);
+                float height = actor::CollisionHeight(other);
+                if (location.x + radius < boxMin.x || location.x - radius > boxMax.x || location.y + radius < boxMin.y || location.y - radius > boxMax.y || location.z + height < boxMin.z || location.z - height > boxMax.z) {
+                    continue;
+                }
+            }
+            float time = 1.0f;
+            Vector normal;
+            int32_t node = -1;
+            bool collided = brush
+                ? brushTrace(other, start, end, {}, time, normal, &node)
+                : cylinderTrace(other, start, end, {}, time, normal);
+            if (collided) {
+                return false;
+            }
+        }
         return true;
     }
 

@@ -94,6 +94,10 @@ namespace dx {
         void resetRunaway();
         void fatal(const std::string& message);
         uint32_t assertionFailures();
+#ifdef __vita__
+        void setVitaProfEnabled(bool enabled);
+        int formatVitaProf(char* buf, size_t cap, int sampledFrames);
+#endif
 
         template <typename T>
         T get(Frame& stack)

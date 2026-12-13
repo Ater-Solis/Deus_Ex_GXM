@@ -10,6 +10,9 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#endif
 
 namespace dx {
     namespace {
@@ -1550,6 +1553,34 @@ namespace dx {
 
         RemoteHook remoteHook = nullptr;
 
+#ifdef __vita__
+        namespace {
+            struct VitaVmProfEntry {
+                UFunction* fn = nullptr;
+                uint64_t selfUs = 0;
+                uint32_t calls = 0;
+            };
+            bool gVitaVmProfOn = false;
+            VitaVmProfEntry gVitaVmProf[64];
+            int gVitaVmProfCount = 0;
+            uint64_t gVitaVmChildUs[260] = {};
+
+            inline void recordVitaVmProf(UFunction* fn, uint64_t selfUs)
+            {
+                for (int i = 0; i < gVitaVmProfCount; i++) {
+                    if (gVitaVmProf[i].fn == fn) {
+                        gVitaVmProf[i].selfUs += selfUs;
+                        gVitaVmProf[i].calls++;
+                        return;
+                    }
+                }
+                if (gVitaVmProfCount < 64) {
+                    gVitaVmProf[gVitaVmProfCount++] = { fn, selfUs, 1 };
+                }
+            }
+        }
+#endif
+
         void callFunction(Frame& stack, UObject* context, UFunction* function, void* result)
         {
             if (!function) {
@@ -1664,12 +1695,28 @@ namespace dx {
                     context->singular = true;
                 }
                 registry.depth++;
+#ifdef __vita__
+                bool prof = gVitaVmProfOn && registry.depth < 258;
+                uint64_t tp0 = prof ? static_cast<uint64_t>(sceKernelGetProcessTimeWide()) : 0;
+                if (prof) {
+                    gVitaVmChildUs[registry.depth] = 0;
+                }
+#endif
                 if (function->scriptOverride) {
                     frame.code = function->stub.data();
                     callNative(frame, context, function, function->scriptOverride, function->returnParm ? localsPtr + function->returnParm->offset : nullptr);
                 } else {
                     execute(frame);
                 }
+#ifdef __vita__
+                if (prof) {
+                    uint64_t totalUs = static_cast<uint64_t>(sceKernelGetProcessTimeWide()) - tp0;
+                    uint64_t childUs = gVitaVmChildUs[registry.depth];
+                    uint64_t selfUs = totalUs > childUs ? (totalUs - childUs) : 0;
+                    recordVitaVmProf(function, selfUs);
+                    gVitaVmChildUs[registry.depth - 1] += totalUs;
+                }
+#endif
                 registry.depth--;
                 if (singular) {
                     context->singular = false;
@@ -1743,6 +1790,38 @@ namespace dx {
                     vitaFnCachePtr[i].cls = nullptr;
                 }
             }
+        }
+
+        void setVitaProfEnabled(bool enabled)
+        {
+            gVitaVmProfOn = enabled;
+        }
+
+        int formatVitaProf(char* buf, size_t cap, int sampledFrames)
+        {
+            if (gVitaVmProfCount == 0 || sampledFrames <= 0) {
+                gVitaVmProfCount = 0;
+                return 0;
+            }
+            std::sort(gVitaVmProf, gVitaVmProf + gVitaVmProfCount,
+                [](const VitaVmProfEntry& a, const VitaVmProfEntry& b) { return a.selfUs > b.selfUs; });
+            double invMs = 0.001 / static_cast<double>(sampledFrames);
+            int n = std::snprintf(buf, cap, "[VM_TOP] self(ms/f):");
+            int lim = std::min(gVitaVmProfCount, 6);
+            for (int i = 0; i < lim && n > 0 && static_cast<size_t>(n) + 48 < cap; i++) {
+                UFunction* f = gVitaVmProf[i].fn;
+                const char* owner = (f && f->outer) ? f->outer->name.c_str() : "?";
+                const char* fname = f ? f->name.c_str() : "?";
+                n += std::snprintf(buf + n, cap - static_cast<size_t>(n), " %s.%s=%.2f(%u)",
+                    owner, fname, static_cast<double>(gVitaVmProf[i].selfUs) * invMs,
+                    gVitaVmProf[i].calls / static_cast<uint32_t>(sampledFrames));
+            }
+            if (n > 0 && static_cast<size_t>(n) + 2 < cap) {
+                buf[n++] = '\n';
+                buf[n] = '\0';
+            }
+            gVitaVmProfCount = 0;
+            return n;
         }
 #endif
 
@@ -2188,6 +2267,13 @@ namespace dx {
                 object->singular = true;
             }
             registry.depth++;
+#ifdef __vita__
+            bool prof = gVitaVmProfOn && registry.depth < 258;
+            uint64_t tp0 = prof ? static_cast<uint64_t>(sceKernelGetProcessTimeWide()) : 0;
+            if (prof) {
+                gVitaVmChildUs[registry.depth] = 0;
+            }
+#endif
             try {
                 if (function->scriptOverride) {
                     frame.code = function->stub.data();
@@ -2198,6 +2284,15 @@ namespace dx {
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "script error in %s: %s\n", function->pathName().c_str(), error.what());
             }
+#ifdef __vita__
+            if (prof) {
+                uint64_t totalUs = static_cast<uint64_t>(sceKernelGetProcessTimeWide()) - tp0;
+                uint64_t childUs = gVitaVmChildUs[registry.depth];
+                uint64_t selfUs = totalUs > childUs ? (totalUs - childUs) : 0;
+                recordVitaVmProf(function, selfUs);
+                gVitaVmChildUs[registry.depth - 1] += totalUs;
+            }
+#endif
             registry.depth--;
             if (singular) {
                 object->singular = false;

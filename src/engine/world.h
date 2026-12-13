@@ -84,6 +84,7 @@ namespace dx {
         bool findSpot(const Vector& extent, Vector& location, bool checkActors, bool assumeFit);
         bool pointCheck(CheckResult& hit, const Vector& location, const Vector& extent, UObject* source, bool checkActors);
         bool lineCheck(CheckResult& hit, const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags);
+        bool sightLineCheck(const Vector& start, const Vector& end, UObject* viewer, UObject* target);
         std::vector<CheckResult> multiLineCheck(const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags, uint8_t nodeFlags = 0);
         bool bspLineCheck(CheckResult& hit, const Vector& start, const Vector& end, const Vector& extent, uint8_t nodeFlags = 0);
         bool fastLineCheck(const Vector& end, const Vector& start);

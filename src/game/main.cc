@@ -1954,7 +1954,7 @@ namespace {
                     }
                 } else {
                     // In-game controls overhaul:
-                    // R = Fire/Click, L = Use/Pickup/Open, Cross = Jump, Circle = Crouch
+                    // R = Fire/Click, L = Use/Pickup/Open (Hold L on body = Pick up without looting), Cross = Jump, Circle = Crouch
                     // Square = Tap Reload / Hold Change Ammo
                     // Triangle = Toggle selected augmentation
                     // D-Pad Up = Tap Put item away / Hold Drop item
@@ -1963,7 +1963,43 @@ namespace {
                     // D-Pad Left = Tap Next augmentation / Hold Augmentation Wheel (Right Stick picks, release chooses)
                     // Select = Inventory, Start = Pause menu
                     mapBtn(SCE_CTRL_RTRIGGER, dx::IK_LeftMouse);
-                    mapBtn(SCE_CTRL_LTRIGGER, dx::IK_RightMouse);
+                    {
+                        static const dx::Name nameDeusExCarcass("DeusExCarcass");
+                        dx::UObject* frobTarget = (player && !player->destroyed && player->data)
+                            ? dx::deusexplayer::FrobTarget(player) : nullptr;
+                        bool lookingAtLootableCarcass = frobTarget && !frobTarget->destroyed && frobTarget->data
+                            && frobTarget->isA(nameDeusExCarcass)
+                            && dx::actor::Inventory(frobTarget) != nullptr;
+                        if (justPressed(SCE_CTRL_LTRIGGER) && lookingAtLootableCarcass) {
+                            vitaLDownTime = nowSec;
+                            vitaLCarcassHold = true;
+                            vitaLCarcassFired = false;
+                        } else if (vitaLCarcassHold) {
+                            if ((pad.buttons & SCE_CTRL_LTRIGGER) != 0) {
+                                if (!vitaLCarcassFired && (nowSec - vitaLDownTime) >= 0.30) {
+                                    vitaLCarcassFired = true;
+                                    if (frobTarget && !frobTarget->destroyed && frobTarget->data
+                                        && frobTarget->isA(nameDeusExCarcass)) {
+                                        dx::UObject* savedInv = dx::actor::Inventory(frobTarget);
+                                        dx::actor::Inventory(frobTarget) = nullptr;
+                                        dx::vm::Call(frobTarget, dx::Name("Frob")).obj(player).obj(nullptr).run();
+                                        if (!frobTarget->destroyed && frobTarget->data) {
+                                            dx::actor::Inventory(frobTarget) = savedInv;
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (!vitaLCarcassFired) {
+                                    handleKey(dx::IK_RightMouse, true);
+                                    handleKey(dx::IK_RightMouse, false);
+                                }
+                                vitaLCarcassHold = false;
+                                vitaLCarcassFired = false;
+                            }
+                        } else {
+                            mapBtn(SCE_CTRL_LTRIGGER, dx::IK_RightMouse);
+                        }
+                    }
                     mapBtn(SCE_CTRL_CROSS, dx::IK_Space);
                     mapBtn(SCE_CTRL_CIRCLE, keyDuck);
                     mapBtn(SCE_CTRL_START, dx::IK_Escape);
@@ -2249,6 +2285,13 @@ namespace {
                     vitaTouchDown = touching;
                     if (dx::extension::wantsMouse()) {
                         dx::extension::mouseButton(dx::IK_LeftMouse, touching);
+                    } else if (touching && vitaWheelMode == 0 && !vitaImeActive) {
+                        int beltSlot = dx::extension::hitTestObjectBelt(vitaCursorX, vitaCursorY);
+                        if (beltSlot >= 0 && beltSlot <= 9) {
+                            uint8_t key = static_cast<uint8_t>(dx::IK_0 + beltSlot);
+                            handleKey(key, true);
+                            handleKey(key, false);
+                        }
                     }
                 }
             }
@@ -2819,6 +2862,9 @@ namespace {
         bool vitaUpHeldFired = false;
         double vitaDownDownTime = 0.0;
         bool vitaDownHeldFired = false;
+        double vitaLDownTime = 0.0;
+        bool vitaLCarcassHold = false;
+        bool vitaLCarcassFired = false;
         double vitaLastWorkMs = 0.0;
         double vitaExtTickSum = 0.0;
         float vitaExtTickAccum = 0.0f;

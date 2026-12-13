@@ -1409,25 +1409,31 @@ namespace dx {
         struct VitaClassCacheEntry {
             UClass* cls = nullptr;
             UFunction* tickFn = nullptr;
-            uint16_t flags = 0;
+            uint32_t flags = 0;
         };
-        constexpr uint16_t VCF_ScriptedPawn = 1 << 0;
-        constexpr uint16_t VCF_Shadow       = 1 << 1;
-        constexpr uint16_t VCF_Mover        = 1 << 2;
-        constexpr uint16_t VCF_ConPlay      = 1 << 3;
-        constexpr uint16_t VCF_Pawn         = 1 << 4;
-        constexpr uint16_t VCF_HasClassTick = 1 << 5;
-        constexpr uint16_t VCF_Effect       = 1 << 6;
-        constexpr uint16_t VCF_Decal        = 1 << 7;
-        constexpr uint16_t VCF_Fragment     = 1 << 8;
-        constexpr uint16_t VCF_Animal       = 1 << 9;
-        constexpr uint16_t VCF_TinyDebris   = 1 << 10;
-        constexpr uint16_t VCF_PureDeco     = 1 << 11;
-        constexpr uint16_t VCF_BloodPool    = 1 << 12;
-        constexpr uint16_t VCF_Inventory    = 1 << 13;
-        constexpr uint16_t VCF_ChargedPick  = 1 << 14;
-        constexpr uint16_t VCF_DeusExPlayer = 1 << 15;
+        constexpr uint32_t VCF_ScriptedPawn = 1u << 0;
+        constexpr uint32_t VCF_Shadow       = 1u << 1;
+        constexpr uint32_t VCF_Mover        = 1u << 2;
+        constexpr uint32_t VCF_ConPlay      = 1u << 3;
+        constexpr uint32_t VCF_Pawn         = 1u << 4;
+        constexpr uint32_t VCF_HasClassTick = 1u << 5;
+        constexpr uint32_t VCF_Effect       = 1u << 6;
+        constexpr uint32_t VCF_Decal        = 1u << 7;
+        constexpr uint32_t VCF_Fragment     = 1u << 8;
+        constexpr uint32_t VCF_Animal       = 1u << 9;
+        constexpr uint32_t VCF_TinyDebris   = 1u << 10;
+        constexpr uint32_t VCF_PureDeco     = 1u << 11;
+        constexpr uint32_t VCF_BloodPool    = 1u << 12;
+        constexpr uint32_t VCF_Inventory    = 1u << 13;
+        constexpr uint32_t VCF_ChargedPick  = 1u << 14;
+        constexpr uint32_t VCF_DeusExPlayer = 1u << 15;
+        constexpr uint32_t VCF_PureDxMover  = 1u << 16;
         VitaClassCacheEntry vitaClassCache[256];
+
+        inline bool isVitaEmptyTickFn(UFunction* fn)
+        {
+            return !fn || (fn->nativeIndex == 0 && (fn->outer == engineClasses().actor || fn->script.size() <= 3));
+        }
 
         inline const VitaClassCacheEntry& getVitaClassEntry(UClass* cls)
         {
@@ -1458,19 +1464,22 @@ namespace dx {
             static const Name nameBp("BloodPool");
             static const Name nameDxDeco("DeusExDecoration");
             static const Name nameDeco("Decoration");
+            static const Name nameDxMover("DeusExMover");
             static const Name nameInv("Inventory");
             static const Name nameChg("ChargedPickup");
             static const Name nameDxPl("DeusExPlayer");
             static const Name nameTk("Tick");
-            uint16_t f = 0;
+            uint32_t f = 0;
             bool isHeavyGib = false;
             bool isTinyDebris = false;
             bool isDxDeco = false;
+            bool isDxMover = false;
             for (const UStruct* s = cls; s; s = s->superStruct()) {
                 if (s->name == nameSP) f |= VCF_ScriptedPawn;
                 else if (s->name == nameAn) f |= VCF_Animal;
                 else if (s->name == nameSh) f |= VCF_Shadow;
                 else if (s->name == nameMv) f |= VCF_Mover;
+                else if (s->name == nameDxMover) isDxMover = true;
                 else if (s->name == nameCp) f |= VCF_ConPlay;
                 else if (s->name == namePn) f |= VCF_Pawn;
                 else if (s->name == nameBd || s->name == nameFf || s->name == nameSc) { isHeavyGib = true; isTinyDebris = true; }
@@ -1485,17 +1494,22 @@ namespace dx {
                 else if (s->name == nameDxPl) f |= VCF_DeusExPlayer;
             }
             if (isHeavyGib) {
-                f &= static_cast<uint16_t>(~VCF_Fragment);
+                f &= ~VCF_Fragment;
                 f |= VCF_Effect;
             }
             if (isTinyDebris) {
                 f |= VCF_TinyDebris;
             }
             UFunction* tickFn = cls->findFunction(nameTk);
-            if (tickFn != nullptr) {
+            if (isVitaEmptyTickFn(tickFn)) {
+                tickFn = nullptr;
+            } else {
                 f |= VCF_HasClassTick;
                 if (isDxDeco && tickFn->outer && (tickFn->outer->name == nameDxDeco || tickFn->outer->name == nameDeco)) {
                     f |= VCF_PureDeco;
+                }
+                if (isDxMover && tickFn->outer && tickFn->outer->name == nameDxMover) {
+                    f |= VCF_PureDxMover;
                 }
             }
             e.cls = cls;
@@ -1503,7 +1517,7 @@ namespace dx {
             e.flags = f;
             return e;
         }
-        inline uint16_t getVitaClassFlags(UClass* cls)
+        inline uint32_t getVitaClassFlags(UClass* cls)
         {
             return getVitaClassEntry(cls).flags;
         }
@@ -1538,7 +1552,7 @@ namespace dx {
         actor::bTicked(a) = tickParity;
 #ifdef __vita__
         const VitaClassCacheEntry& classEntry = getVitaClassEntry(a->cls);
-        const uint16_t cf = classEntry.flags;
+        const uint32_t cf = classEntry.flags;
         bool isScriptedPawn = (cf & VCF_ScriptedPawn) != 0;
         bool isPawnActor = (cf & VCF_Pawn) != 0;
         bool profPawn = isScriptedPawn && ((frame & 7u) == 0u);
@@ -1612,6 +1626,10 @@ namespace dx {
                         tickEventDelta = std::min(deltaSeconds * 4.0f, 0.20f);
                     }
                 }
+                if ((cf & VCF_PureDxMover) && !deusexmover::bPicking(a)) {
+                    // DeusExMover.Tick() only updates lockpicking progress when bPicking != 0.
+                    runTickEvent = false;
+                }
                 if (runTickEvent) {
                     if (!a->stateFrame) {
                         if (classEntry.tickFn) {
@@ -1620,8 +1638,9 @@ namespace dx {
                         }
                     } else {
                         static const Name nameTick("Tick");
-                        vm::Call tick(a, nameTick);
-                        if (tick.valid()) {
+                        UFunction* tickFn = vm::findEvent(a, nameTick);
+                        if (!isVitaEmptyTickFn(tickFn)) {
+                            vm::Call tick(a, tickFn);
                             tick.f(tickEventDelta).run();
                         }
                     }
@@ -1856,6 +1875,7 @@ namespace dx {
             int updated = 0;
 #ifdef __vita__
             const bool profFrame = (frame & 7u) == 0u;
+            vm::setVitaProfEnabled(profFrame);
             const bool rebuildActive = (vitaActiveTickLevel != levelInfo) || (actors.size() != vitaActiveTickCount) || ((frame & 15u) == 5u);
             if (rebuildActive) {
                 vitaActiveTickIndices.clear();
@@ -1881,7 +1901,7 @@ namespace dx {
                 float actorDelta = delta;
                 bool keepActive = true;
                 if (a != localPlayer) {
-                    uint16_t cf = getVitaClassFlags(a->cls);
+                    uint32_t cf = getVitaClassFlags(a->cls);
                     UObject* aOwner = actor::Owner(a);
                     if (cf & VCF_Shadow) {
                         // Native C++ character shadow replacement: bypass UnrealScript Shadow.Tick()
@@ -2084,6 +2104,7 @@ namespace dx {
             }
             inTick = false;
 #ifdef __vita__
+            vm::setVitaProfEnabled(false);
             auto wt3 = std::chrono::steady_clock::now();
             if (!levelinfo::bPlayersOnly(levelInfo) && (frame & 1u) == 0u) {
                 aiEvents();
@@ -2130,6 +2151,11 @@ namespace dx {
                     buf[n] = '\0';
                 }
                 vitaWorldLog(buf, std::min<int>(n, static_cast<int>(sizeof(buf) - 1)));
+                char vmBuf[512];
+                int vn = vm::formatVitaProf(vmBuf, sizeof(vmBuf), std::max(vitaTickProf.frames / 8, 1));
+                if (vn > 0) {
+                    vitaWorldLog(vmBuf, std::min<int>(vn, static_cast<int>(sizeof(vmBuf) - 1)));
+                }
                 vitaTickProf = {};
             }
 #else

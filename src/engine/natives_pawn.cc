@@ -1320,7 +1320,7 @@ namespace dx {
                 UObject* node = list.path[0];
                 if (world().fastLineCheck(actor::Location(node), view)) {
 #ifdef __vita__
-                    if (tested >= 4) {
+                    if (tested >= 10) {
                         return false;
                     }
                     tested++;
@@ -1528,19 +1528,20 @@ namespace dx {
             Vector loc {};
             Vector dest {};
         };
-        static VitaPathFailSlot vitaFindPathFail[64];
-        static VitaPathFailSlot vitaRandDestFail[64];
+        static VitaPathFailSlot vitaFindPathFail[128];
+        static VitaPathFailSlot vitaRandDestFail[128];
+
+        inline size_t vitaPathFailKey(UObject* self, UObject* goal)
+        {
+            return ((reinterpret_cast<uintptr_t>(self) >> 4) ^ (reinterpret_cast<uintptr_t>(goal) >> 3)) & 127u;
+        }
 
         inline bool vitaPathFailRecent(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc, const Vector& dest)
         {
-            const VitaPathFailSlot& s = table[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            const VitaPathFailSlot& s = table[vitaPathFailKey(self, goal)];
             uint64_t f = world().frame;
             if (s.level != world().level || s.pawn != self) {
                 return false;
-            }
-            // Prevent a single pawn from running > 2 failed full pathfinds inside the exact same frame
-            if (s.failCountFrame == f && s.failsThisFrame >= 2) {
-                return true;
             }
             return s.goal == goal
                 && f >= s.frame && (f - s.frame) < 5u
@@ -1550,16 +1551,8 @@ namespace dx {
 
         inline void vitaPathFailRecord(VitaPathFailSlot* table, UObject* self, UObject* goal, const Vector& loc, const Vector& dest)
         {
-            VitaPathFailSlot& s = table[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            VitaPathFailSlot& s = table[vitaPathFailKey(self, goal)];
             uint64_t f = world().frame;
-            if (s.level == world().level && s.pawn == self && s.failCountFrame == f) {
-                if (s.failsThisFrame < 255) {
-                    s.failsThisFrame++;
-                }
-            } else {
-                s.failCountFrame = f;
-                s.failsThisFrame = 1;
-            }
             s.level = world().level;
             s.pawn = self;
             s.goal = goal;
@@ -1865,6 +1858,23 @@ namespace dx {
                     return 1;
                 }
             }
+#ifdef __vita__
+            const Vector selfLoc = actor::Location(self);
+            const float selfHeight = actor::CollisionHeight(self);
+            for (const VitaNavEntry& e : vitaNavigationNodes()) {
+                if (!(std::abs(e.loc.z - selfLoc.z) < selfHeight)) {
+                    continue;
+                }
+                float dx = e.loc.x - selfLoc.x;
+                float dy = e.loc.y - selfLoc.y;
+                if (dx * dx + dy * dy < maxDistance) {
+                    onPath = true;
+                    if (e.node == target || canMoveTo(self, e.node, target)) {
+                        return 1;
+                    }
+                }
+            }
+#else
             for (UObject* node = navigationList(); node; node = navigationpoint::nextNavigationPoint(node)) {
                 if (near(node)) {
                     onPath = true;
@@ -1873,6 +1883,7 @@ namespace dx {
                     }
                 }
             }
+#endif
             if (onPath && actor::Physics(self) != PHYS_Flying) {
                 return 0;
             }
@@ -1916,13 +1927,19 @@ namespace dx {
                 UObject* target = nullptr;
                 uint64_t frame = 0;
                 Vector loc {};
+                Vector targetLoc {};
                 bool ok = false;
             };
-            static VitaReachCache cache[64];
-            VitaReachCache& s = cache[(reinterpret_cast<uintptr_t>(self) >> 4) & 63u];
+            static VitaReachCache cache[128];
+            size_t slot = ((reinterpret_cast<uintptr_t>(self) >> 4) ^ (reinterpret_cast<uintptr_t>(target) >> 3)) & 127u;
+            VitaReachCache& s = cache[slot];
             Vector curLoc = actor::Location(self);
-            if (s.level == world().level && s.pawn == self && s.target == target && s.frame == world().frame
-                && (curLoc - s.loc).sizeSquared() < 16.0f * 16.0f) {
+            Vector curTargetLoc = (target && target->data && !target->destroyed) ? actor::Location(target) : Vector {};
+            uint64_t curFrame = world().frame;
+            if (s.level == world().level && s.pawn == self && s.target == target
+                && curFrame >= s.frame && (curFrame - s.frame) < 4u
+                && (curLoc - s.loc).sizeSquared() < 12.0f * 12.0f
+                && (curTargetLoc - s.targetLoc).sizeSquared() < 12.0f * 12.0f) {
                 vm::retBool(result, s.ok);
                 return;
             }
@@ -1930,7 +1947,7 @@ namespace dx {
             bool ok = execActorReachable(self, target);
             vitaPawnNatProf.reachUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tr0);
             vitaPawnNatProf.reachCalls++;
-            s = { world().level, self, target, world().frame, curLoc, ok };
+            s = { world().level, self, target, curFrame, curLoc, curTargetLoc, ok };
             vm::retBool(result, ok);
 #else
             vm::retBool(result, execActorReachable(self, target));

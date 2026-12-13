@@ -130,23 +130,33 @@ namespace dx {
         uint8_t allianceType(UObject* self, Name alliance)
         {
             uint8_t result = 1;
-            static const Name nameAlliancesEx("AlliancesEx");
-            UProperty* property = self->cls->findProperty(nameAlliancesEx);
-            if (property && property->structType) {
-                UStruct* layout = property->structType;
-                static const Name nameAllianceName("AllianceName");
-                UProperty* nameProperty = layout->findProperty(nameAllianceName);
-                static const Name nameAllianceLevel("AllianceLevel");
-                UProperty* levelProperty = layout->findProperty(nameAllianceLevel);
-                static const Name nameAgitationLevel("AgitationLevel");
-                UProperty* agitationProperty = layout->findProperty(nameAgitationLevel);
+            static UProperty* property = nullptr;
+            static UProperty* nameProperty = nullptr;
+            static UProperty* levelProperty = nullptr;
+            static UProperty* agitationProperty = nullptr;
+            if (__builtin_expect(!property, 0)) {
+                static const Name nameAlliancesEx("AlliancesEx");
+                property = self->cls->findProperty(nameAlliancesEx);
+                if (property && property->structType) {
+                    UStruct* layout = property->structType;
+                    static const Name nameAllianceName("AllianceName");
+                    static const Name nameAllianceLevel("AllianceLevel");
+                    static const Name nameAgitationLevel("AgitationLevel");
+                    nameProperty = layout->findProperty(nameAllianceName);
+                    levelProperty = layout->findProperty(nameAllianceLevel);
+                    agitationProperty = layout->findProperty(nameAgitationLevel);
+                }
+            }
+            if (property && nameProperty && levelProperty && agitationProperty) {
+                const size_t elemSize = property->elementSize();
+                const uint8_t* base = self->data + property->offset;
                 for (int32_t i = 0; i < property->arrayDim; i++) {
-                    uint8_t* entry = self->data + property->offset + static_cast<size_t>(i) * property->elementSize();
-                    if (*reinterpret_cast<Name*>(entry + nameProperty->offset) != alliance) {
+                    const uint8_t* entry = base + static_cast<size_t>(i) * elemSize;
+                    if (*reinterpret_cast<const Name*>(entry + nameProperty->offset) != alliance) {
                         continue;
                     }
-                    float level = *reinterpret_cast<float*>(entry + levelProperty->offset);
-                    float agitation = *reinterpret_cast<float*>(entry + agitationProperty->offset);
+                    float level = *reinterpret_cast<const float*>(entry + levelProperty->offset);
+                    float agitation = *reinterpret_cast<const float*>(entry + agitationProperty->offset);
                     if (level < 0 || agitation >= 1.0f) {
                         result = 2;
                     } else if (level > 0) {
@@ -201,12 +211,25 @@ namespace dx {
             vm::finish(stack);
             bool valid = enemy && enemy != self && !enemy->destroyed && isPawn(enemy) && pawn::Health(enemy) > 0 && !actor::bDeleteMe(enemy);
             if (valid) {
-                uint8_t* detectable = field(enemy, "bDetectable");
-                if (detectable && !*reinterpret_cast<uint32_t*>(detectable)) {
+                static bool pawnFlagsInit = false;
+                static int32_t offDetectable = -1;
+                static int32_t offIgnore = -1;
+                if (__builtin_expect(!pawnFlagsInit, 0)) {
+                    UClass* pawnCls = engineClasses().pawn;
+                    if (pawnCls) {
+                        if (UProperty* p = pawnCls->findProperty(Name("bDetectable"))) {
+                            offDetectable = static_cast<int32_t>(p->offset);
+                        }
+                        if (UProperty* p = pawnCls->findProperty(Name("bIgnore"))) {
+                            offIgnore = static_cast<int32_t>(p->offset);
+                        }
+                        pawnFlagsInit = true;
+                    }
+                }
+                if (offDetectable >= 0 && !*reinterpret_cast<uint32_t*>(enemy->data + offDetectable)) {
                     valid = false;
                 }
-                uint8_t* ignore = field(enemy, "bIgnore");
-                if (ignore && *reinterpret_cast<uint32_t*>(ignore)) {
+                if (valid && offIgnore >= 0 && *reinterpret_cast<uint32_t*>(enemy->data + offIgnore)) {
                     valid = false;
                 }
             }

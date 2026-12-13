@@ -4090,6 +4090,75 @@ namespace dx::extension {
         return true;
     }
 
+    int hitTestObjectBelt(float screenX, float screenY)
+    {
+        State& s = state();
+        if (!s.root || s.root->destroyed) {
+            return -1;
+        }
+        float scale = virtualScale();
+        if (scale <= 0.0f) {
+            scale = 1.0f;
+        }
+        float vx = screenX / scale;
+        float vy = screenY / scale;
+        static const Name nameBelt("HUDObjectBelt");
+        static const Name nameSlot("HUDObjectSlot");
+        static const Name nameObjNum("objectNum");
+        struct SlotHit {
+            UWindow* win;
+            float ax;
+            float ay;
+            float w;
+            float h;
+        };
+        std::vector<SlotHit> slots;
+        std::function<void(UWindow*, bool)> walk = [&](UWindow* node, bool inBelt) {
+            if (!node || node->destroyed || !node->visible()) {
+                return;
+            }
+            bool nowInBelt = inBelt || (node->cls && node->isA(nameBelt));
+            if (nowInBelt && node->cls && node->isA(nameSlot)) {
+                float ax = 0.0f;
+                float ay = 0.0f;
+                node->absolutePosition(ax, ay);
+                float w = node->width();
+                float h = node->height();
+                if (w > 4.0f && h > 4.0f) {
+                    slots.push_back({ node, ax, ay, w, h });
+                }
+            }
+            for (UWindow* child = node->firstChild(); child; child = child->nextSibling()) {
+                walk(child, nowInBelt);
+            }
+        };
+        walk(s.root, false);
+        if (slots.empty()) {
+            return -1;
+        }
+        std::sort(slots.begin(), slots.end(), [](const SlotHit& a, const SlotHit& b) {
+            return a.ax < b.ax;
+        });
+        for (size_t i = 0; i < slots.size(); i++) {
+            const SlotHit& sh = slots[i];
+            if (vx >= sh.ax - 2.0f && vx <= sh.ax + sh.w + 2.0f
+                && vy >= sh.ay - 4.0f && vy <= sh.ay + sh.h + 6.0f) {
+                if (sh.win->cls && sh.win->data) {
+                    UProperty* p = sh.win->cls->findProperty(nameObjNum);
+                    if (p && p->type == PropType::Int) {
+                        int32_t num = *reinterpret_cast<int32_t*>(sh.win->data + p->offset);
+                        if (num >= 0 && num <= 9) {
+                            return num;
+                        }
+                    }
+                }
+                // Fallback by left-to-right visual order: slots 1..9, then 0
+                return (i < 9) ? static_cast<int>(i + 1) : 0;
+            }
+        }
+        return -1;
+    }
+
     bool isEditFocused()
     {
         State& s = state();

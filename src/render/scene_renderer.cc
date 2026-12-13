@@ -3099,7 +3099,7 @@ namespace dx {
                 if (p.radius <= 0.0f) {
                     continue;
                 }
-                float reach = p.radius * 1.5f;
+                float reach = p.radius;
                 float distSq = (p.location - actorLocation).sizeSquared();
                 if (distSq >= reach * reach) {
                     continue;
@@ -3125,7 +3125,7 @@ namespace dx {
                 p.outer = 0.0f; // Soft omnidirectional indirect bounce
                 actorLights.push_back(lights[idx]);
                 actorLightPrepared.push_back(p);
-                actorLightColors.push_back(lightColors[idx] * 0.45f);
+                actorLightColors.push_back(lightColors[idx] * 0.35f);
             }
         };
         if (actorLeaf < 0 || model->leaves.empty() || static_cast<size_t>(actorLeaf) >= model->leaves.size()) {
@@ -3251,9 +3251,8 @@ namespace dx {
             actorLightPrepared.push_back(prepared);
             actorLightColors.push_back(color * factor);
         }
-        if (actorLights.empty()) {
-            fallbackNearestLights();
-        }
+        // When actorLeaf >= 0 and actorLights is empty, the actor is genuinely in darkness
+        // (occluded from all lights or outside light radii). Do not invent through-wall fallback lights.
     }
 
     void SceneRenderer::collectLights(const std::vector<UObject*>& actors)

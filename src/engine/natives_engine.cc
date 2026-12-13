@@ -344,8 +344,26 @@ namespace dx {
             UClass* cls = classParam(stack);
             UObject** out = vm::getRef<UObject*>(stack);
             vm::finish(stack);
+#ifdef __vita__
+            if (cls) {
+                auto list = cachedActorsOfClass(cls);
+                size_t index = 0;
+                vm::iterate(stack, [&]() {
+                    while (list && index < list->size()) {
+                        UObject* a = (*list)[index++];
+                        if (a && !a->destroyed && isOwnedBy(a, self)) {
+                            *out = a;
+                            return true;
+                        }
+                    }
+                    *out = nullptr;
+                    return false;
+                });
+                return;
+            }
+#endif
             liveIterator(stack, out, [&](UObject* a) {
-                return matches(a, cls) && isOwnedBy(a, self);
+                return isOwnedBy(a, self) && matches(a, cls);
             });
         }
 
@@ -355,7 +373,7 @@ namespace dx {
             UObject** out = vm::getRef<UObject*>(stack);
             vm::finish(stack);
             liveIterator(stack, out, [&](UObject* a) {
-                return matches(a, cls) && actor::Base(a) == self;
+                return actor::Base(a) == self && matches(a, cls);
             });
         }
 
@@ -566,6 +584,31 @@ namespace dx {
             UObject** out = vm::getRef<UObject*>(stack);
             int32_t* index = vm::getRef<int32_t>(stack);
             vm::finish(stack);
+#ifdef __vita__
+            if (cls) {
+                auto list = cachedActorsOfClass(cls);
+                size_t total = list ? list->size() : 0;
+                size_t slot = (*index >= 0 && static_cast<size_t>(*index) < total) ? static_cast<size_t>(*index) : 0;
+                size_t scanned = 0;
+                vm::iterate(stack, [&]() {
+                    *out = nullptr;
+                    while (list && scanned < total) {
+                        if (slot >= total) {
+                            slot = 0;
+                        }
+                        UObject* a = (*list)[slot++];
+                        scanned++;
+                        if (a && !a->destroyed) {
+                            *out = a;
+                            break;
+                        }
+                    }
+                    *index = static_cast<int32_t>(slot);
+                    return *out != nullptr;
+                });
+                return;
+            }
+#endif
             auto count = []() {
                 return World::current ? world().actors.size() : size_t { 0 };
             };
