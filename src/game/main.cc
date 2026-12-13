@@ -2295,6 +2295,48 @@ namespace {
                     }
                 }
             }
+
+            // Rear touchpad: Left half (x < 760) = Lean Left, Right half (x > 1160) = Lean Right
+            {
+                bool wantLeanLeft = false;
+                bool wantLeanRight = false;
+                bool inGameLean = !blockTouch && !dx::extension::wantsMouse() && vitaWheelMode == 0 && !vitaImeActive;
+                SceTouchData backTouch {};
+                if (inGameLean && sceTouchPeek(SCE_TOUCH_PORT_BACK, &backTouch, 1) >= 0 && backTouch.reportNum > 0) {
+                    for (uint32_t ti = 0; ti < backTouch.reportNum; ti++) {
+                        int16_t bx = backTouch.report[ti].x;
+                        if (bx < 760) {
+                            wantLeanLeft = true;
+                        } else if (bx > 1160) {
+                            wantLeanRight = true;
+                        }
+                    }
+                    if (wantLeanLeft && wantLeanRight) {
+                        wantLeanLeft = false;
+                        wantLeanRight = false;
+                    }
+                }
+                if (wantLeanLeft != vitaLeanLeftDown || wantLeanRight != vitaLeanRightDown) {
+                    uint8_t keyLeanL = static_cast<uint8_t>(dx::IK_A + ('Q' - 'A'));
+                    uint8_t keyLeanR = static_cast<uint8_t>(dx::IK_A + ('E' - 'A'));
+                    for (int k = 1; k < 255; k++) {
+                        std::string b = dx::console::binding(static_cast<uint8_t>(k));
+                        if (dx::iequals(b, "LeanLeft")) {
+                            keyLeanL = static_cast<uint8_t>(k);
+                        } else if (dx::iequals(b, "LeanRight")) {
+                            keyLeanR = static_cast<uint8_t>(k);
+                        }
+                    }
+                    if (wantLeanLeft != vitaLeanLeftDown) {
+                        vitaLeanLeftDown = wantLeanLeft;
+                        handleKey(keyLeanL, wantLeanLeft);
+                    }
+                    if (wantLeanRight != vitaLeanRightDown) {
+                        vitaLeanRightDown = wantLeanRight;
+                        handleKey(keyLeanR, wantLeanRight);
+                    }
+                }
+            }
 #else
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
@@ -2846,6 +2888,8 @@ namespace {
         uint32_t vitaPrevButtons = 0;
         uint8_t vitaMoveMask = 0;
         bool vitaTouchDown = false;
+        bool vitaLeanLeftDown = false;
+        bool vitaLeanRightDown = false;
         float vitaCursorX = 480.0f;
         float vitaCursorY = 272.0f;
         double vitaWorkMsSum = 0.0;
@@ -3001,6 +3045,7 @@ int main(int argc, char** argv)
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
     sceMotionStartSampling();
     sceMotionSetGyroBiasCorrection(1);
     sceMotionSetDeadband(1);

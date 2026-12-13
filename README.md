@@ -18,7 +18,7 @@ Native PlayStation Vita port of **OpenDE** (an open-source Unreal Engine 1 reimp
 | **Left Stick** | Move |
 | **Right Stick** | Look / Aim |
 | **R** | Fire / Use Equipped Item |
-| **L** | Interact / Pick Up / Open |
+| **L** | Tap: Interact / Loot / Open · Hold (on body): Pick Up Body Without Looting |
 | **Cross (×)** | Jump |
 | **Circle (○)** | Crouch |
 | **Square (□)** | Tap: Reload · Hold: Change Ammo Type |
@@ -27,6 +27,9 @@ Native PlayStation Vita port of **OpenDE** (an open-source Unreal Engine 1 reimp
 | **D-Pad Down** | Tap: Zoom (Scope / Binoculars) · Hold: Toggle Weapon Laser Sight |
 | **D-Pad Right** | Tap: Next Belt Item · Hold: Belt Radial Wheel (Right Stick to select) |
 | **D-Pad Left** | Tap: Next Augmentation · Hold: Augmentation Radial Wheel (Right Stick to select) |
+| **Front Touchscreen** | In-Game: Tap HUD Object Belt Icons (`1`–`9`, `0`) to Equip · UI: Cursor & Click |
+| **Rear Touchpad** | Hold Left Side: Lean Left · Hold Right Side: Lean Right |
+| **Gyro (Motion)** | Optional Gyro Aim & Sensitivity (Settings → **Vita**) |
 | **Select** | Inventory / Persona Screen |
 | **Start** | Pause Menu |
 
