@@ -1445,6 +1445,9 @@ namespace dx {
             }
             if (!startAnchor && !findEndPoint(endPoints, self, startAnchor)) {
                 moveBack(self, real);
+#ifdef __vita__
+                vitaPathFailRecord(vitaFindPathFail, self, nullptr, real);
+#endif
                 return false;
             }
             if (startAnchor) {
@@ -1531,6 +1534,9 @@ namespace dx {
             }
             if (!startAnchor && !findEndPoint(endPoints, self, startAnchor)) {
                 moveBack(self, real);
+#ifdef __vita__
+                vitaPathFailRecord(vitaFindPathFail, self, nullptr, real);
+#endif
                 return false;
             }
             if (startAnchor) {
