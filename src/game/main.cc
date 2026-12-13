@@ -134,6 +134,30 @@ namespace {
             vitaLogFlush();
         }
     }
+
+    static bool vitaHighPerfClock = false;
+
+    void vitaSetPowerMode(bool highPerf, const char* reason)
+    {
+        if (highPerf == vitaHighPerfClock) {
+            return;
+        }
+        if (highPerf) {
+            scePowerSetArmClockFrequency(444);
+            scePowerSetBusClockFrequency(222);
+            scePowerSetGpuClockFrequency(222);
+            scePowerSetGpuXbarClockFrequency(166);
+            vitaHighPerfClock = true;
+            vitaLog("[POWER] Clock -> 444MHz CPU / 222MHz GPU (%s)\n", reason);
+        } else {
+            scePowerSetArmClockFrequency(333);
+            scePowerSetBusClockFrequency(166);
+            scePowerSetGpuClockFrequency(166);
+            scePowerSetGpuXbarClockFrequency(111);
+            vitaHighPerfClock = false;
+            vitaLog("[POWER] Clock -> 333MHz CPU / 166MHz GPU (%s)\n", reason);
+        }
+    }
 }
 
 extern "C" void dxVitaLogAppend(const char* text, size_t len)
@@ -812,7 +836,11 @@ namespace {
             }
             addSwitchChoice(screen, next, "MenuChoice_LimitTextureAnimation", "Limit Texture A|&nimation", "Keeps water and fire textures at 60 updates per second. Off matches the original game.", "LimitTextureAnimation", true);
             addEnumChoice(screen, next + 1, "MenuChoice_AmbientOcclusion", "Ambient |&Occlusion", "Adds soft contact shadows under characters and objects. Higher levels are smoother and cost more performance. Off matches the original game.", "AmbientOcclusion", { "Off", "Low", "Medium", "High" }, 0);
+#ifdef __vita__
+            addEnumChoice(screen, next + 2, "MenuChoice_UIScale", "|&UI Scale", "Size of menus and the HUD. Auto uses 1.25x in-game and 1.13x in menus so nothing clips.", "UIScale", { "Auto", "1.0x", "1.13x", "1.25x", "1.35x", "1.5x" }, 0);
+#else
             addEnumChoice(screen, next + 2, "MenuChoice_UIScale", "|&UI Scale", "Size of menus and the HUD. Auto keeps the whole interface on screen. Larger scales can push long conversations and some menus off the screen.", "UIScale", { "Auto", "1x", "2x", "3x", "4x" }, 0);
+#endif
             dx::UObject* graphicsDefaults = screen->defaultObject;
             int gap = *reinterpret_cast<int32_t*>(graphicsDefaults->propertyAddress(dx::Name("choiceVerticalGap")));
             int sliderRow = *reinterpret_cast<int32_t*>(graphicsDefaults->propertyAddress(dx::Name("choiceStartY"))) + 8 * gap;
@@ -929,7 +957,9 @@ namespace {
             render.textureRate = 30.0f;
             render.ambientOcclusion = dx::OcclusionQuality::Off;
             renderer->setOptions(render);
-            dx::extension::setUIScale(0.0f);
+            const float vitaUiScales[] = { 0.0f, 1.0f, 544.0f / 480.0f, 1.25f, 1.35f, 1.5f };
+            int uiScaleIdx = std::clamp(videoSetting("UIScale", 0), 0, 5);
+            dx::extension::setUIScale(vitaUiScales[uiScaleIdx]);
             return;
 #else
             render.anisotropy = static_cast<float>(1 << std::clamp(videoSetting("Anisotropy", 0), 0, 4));
@@ -1937,7 +1967,7 @@ namespace {
                     // Square = Tap Reload / Hold Change Ammo
                     // Triangle = Toggle selected augmentation
                     // D-Pad Up = Tap Put item away / Hold Drop item
-                    // D-Pad Down = Zoom (Scope / Binoculars)
+                    // D-Pad Down = Tap Zoom (Scope / Binoculars) / Hold Toggle Weapon Laser Sight
                     // D-Pad Right = Tap Next belt item / Hold Belt Wheel (Right Stick picks, release chooses)
                     // D-Pad Left = Tap Next augmentation / Hold Augmentation Wheel (Right Stick picks, release chooses)
                     // Select = Inventory, Start = Pause menu
@@ -1957,7 +1987,31 @@ namespace {
                     } else if ((pad.buttons & SCE_CTRL_SQUARE) != 0 && !vitaSquareHeldFired && (nowSec - vitaSquareDownTime) >= 0.35) {
                         vitaSquareHeldFired = true;
                         if (player && !player->destroyed) {
-                            dx::console::execute(player, "CycleAmmo");
+                            bool switched = false;
+                            for (const char* fn : { "NextAmmo", "SwitchAmmo", "CycleAmmo" }) {
+                                dx::vm::Call call(player, dx::Name(fn));
+                                if (call.valid()) {
+                                    call.run();
+                                    switched = true;
+                                    break;
+                                }
+                            }
+                            if (!switched) {
+                                dx::UObject* held = dx::deusexplayer::inHand(player);
+                                if (held && !held->destroyed) {
+                                    for (const char* fn : { "CycleAmmo", "NextAmmo" }) {
+                                        dx::vm::Call call(held, dx::Name(fn));
+                                        if (call.valid()) {
+                                            call.run();
+                                            switched = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!switched) {
+                                dx::console::execute(player, "NextAmmo");
+                            }
                         }
                     } else if (justReleased(SCE_CTRL_SQUARE) && !vitaSquareHeldFired) {
                         if (player && !player->destroyed) {
@@ -1996,14 +2050,48 @@ namespace {
                         }
                     }
 
-                    // D-Pad Down: Zoom with scope and binoculars
-                    if (justPressed(SCE_CTRL_DOWN) && player && !player->destroyed) {
-                        dx::UObject* held = dx::deusexplayer::inHand(player);
-                        static const dx::Name nameBino("Binoculars");
-                        if (held && !held->destroyed && held->isA(nameBino)) {
-                            dx::vm::Call(held, dx::Name("Activate")).run();
-                        } else {
-                            dx::console::execute(player, "ToggleScope");
+                    // D-Pad Down: Tap = Zoom (Scope / Binoculars), Hold (>= 0.35s) = Toggle Weapon Laser Sight
+                    if (justPressed(SCE_CTRL_DOWN)) {
+                        vitaDownDownTime = nowSec;
+                        vitaDownHeldFired = false;
+                    } else if ((pad.buttons & SCE_CTRL_DOWN) != 0 && !vitaDownHeldFired && (nowSec - vitaDownDownTime) >= 0.35) {
+                        vitaDownHeldFired = true;
+                        if (player && !player->destroyed) {
+                            bool toggled = false;
+                            for (const char* fn : { "ToggleLaser", "LaserToggle" }) {
+                                dx::vm::Call call(player, dx::Name(fn));
+                                if (call.valid()) {
+                                    call.run();
+                                    toggled = true;
+                                    break;
+                                }
+                            }
+                            if (!toggled) {
+                                dx::UObject* held = dx::deusexplayer::inHand(player);
+                                if (held && !held->destroyed) {
+                                    for (const char* fn : { "LaserToggle", "ToggleLaser" }) {
+                                        dx::vm::Call call(held, dx::Name(fn));
+                                        if (call.valid()) {
+                                            call.run();
+                                            toggled = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!toggled) {
+                                dx::console::execute(player, "LaserToggle");
+                            }
+                        }
+                    } else if (justReleased(SCE_CTRL_DOWN) && !vitaDownHeldFired) {
+                        if (player && !player->destroyed) {
+                            dx::UObject* held = dx::deusexplayer::inHand(player);
+                            static const dx::Name nameBino("Binoculars");
+                            if (held && !held->destroyed && held->isA(nameBino)) {
+                                dx::vm::Call(held, dx::Name("Activate")).run();
+                            } else {
+                                dx::console::execute(player, "ToggleScope");
+                            }
                         }
                     }
 
@@ -2561,6 +2649,40 @@ namespace {
             double audMs = static_cast<double>(tBeforeSwap - tAfterRender) * 1000.0 / freq;
             double swapMs = static_cast<double>(tAfterSwap - tBeforeSwap) * 1000.0 / freq;
             double workMs = static_cast<double>(tAfterSwap - frameStart) * 1000.0 / freq;
+            // Dynamic clock governor: stays at stock 333/166 MHz for normal gameplay/menus,
+            // ramps up to Sony's 444/222 MHz mode during heavy combat/crowded scenes, and
+            // ramps back down after ~3s of calm frames.
+            {
+                static double vitaEmaWorkMs = 20.0;
+                static int vitaHighFrames = 0;
+                static int vitaLowFrames = 0;
+                if (workMs < 200.0) {
+                    double clampedWork = std::min(workMs, 100.0);
+                    vitaEmaWorkMs = vitaEmaWorkMs * 0.85 + clampedWork * 0.15;
+                    if (!vitaHighPerfClock) {
+                        if (workMs > 30.0) {
+                            vitaHighFrames++;
+                        } else {
+                            vitaHighFrames = 0;
+                        }
+                        if ((vitaEmaWorkMs > 30.0 && vitaHighFrames >= 5) || (vitaHighFrames >= 3 && workMs > 38.0)) {
+                            vitaSetPowerMode(true, "heavy load");
+                            vitaHighFrames = 0;
+                            vitaLowFrames = 0;
+                        }
+                    } else {
+                        if (vitaEmaWorkMs < 21.0 && workMs < 24.0) {
+                            vitaLowFrames++;
+                        } else {
+                            vitaLowFrames = 0;
+                        }
+                        if (vitaLowFrames >= 90) {
+                            vitaSetPowerMode(false, "calm load");
+                            vitaLowFrames = 0;
+                        }
+                    }
+                }
+            }
             vitaWorkMsSum += workMs;
             vitaWorkMsMax = std::max(vitaWorkMsMax, workMs);
             vitaFrameCount++;
@@ -2572,8 +2694,8 @@ namespace {
 #else
                 unsigned err = static_cast<unsigned>(glGetError());
 #endif
-                vitaLog("[PERF] frame=%d fps=%.1f tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
-                    frame, fps, tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
+                vitaLog("[PERF] frame=%d fps=%.1f clk=%d tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
+                    frame, fps, vitaHighPerfClock ? 444 : 333, tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
                 if (vitaFrameCount >= 30) {
                     vitaWorkMsSum = 0.0;
                     vitaWorkMsMax = 0.0;
@@ -2642,6 +2764,8 @@ namespace {
         bool vitaSquareHeldFired = false;
         double vitaUpDownTime = 0.0;
         bool vitaUpHeldFired = false;
+        double vitaDownDownTime = 0.0;
+        bool vitaDownHeldFired = false;
         double vitaRightDownTime = 0.0;
         double vitaLeftDownTime = 0.0;
         int vitaSelectedAugHotKey = 3;
@@ -2763,9 +2887,12 @@ namespace {
 int main(int argc, char** argv)
 {
 #ifdef __vita__
+    scePowerSetArmClockFrequency(333);
+    scePowerSetBusClockFrequency(166);
     scePowerSetGpuClockFrequency(166);
+    scePowerSetGpuXbarClockFrequency(111);
     vitaLogReset();
-    vitaLog("OpenDE PS Vita Prototype starting (333MHz CPU / 166MHz GPU, 640x368 3D, 30fps cap)...\n");
+    vitaLog("OpenDE PS Vita Prototype starting (dynamic 333/444MHz CPU, 166/222MHz GPU, 640x368 3D, 30fps cap)...\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
@@ -2826,6 +2953,7 @@ int main(int argc, char** argv)
         vitaLog("Unknown C++ exception\n");
         result = 1;
     }
+    vitaSetPowerMode(false, "exit");
     vitaLog("Exiting with code %d\n", result);
     vitaLogFlush();
     dx::audio::shutdown();

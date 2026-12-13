@@ -185,7 +185,18 @@ namespace dx::extension {
         if (state().uiScale > 0) {
             return state().uiScale;
         }
+#ifdef __vita__
+        // On PS Vita (960x544), 1.0x is too small on the 5" screen.
+        // Fit full-screen 480p menus/inventory/conversations at 544/480 (~1.133x) so nothing clips,
+        // and scale the in-game HUD & subtitles to 1.25x for comfortable readability.
+        State& s = state();
+        if (s.root && !s.root->destroyed && s.root->isCursorVisible()) {
+            return std::max(fittedHeight() / 480.0f, 1.0f);
+        }
+        return 1.25f;
+#else
         return std::max(std::floor(fittedHeight() / 600.0f), 1.0f);
+#endif
     }
 
     float virtualHeight()

@@ -2996,7 +2996,11 @@ namespace dx {
                 visible = false;
             } else if (!isStatic && actor::bMovable(light)) {
                 visible = true;
+#ifdef __vita__
+            } else if (firstSee || actor::SpecialTag(light) == 0 || ((static_cast<int32_t>(light->handle) ^ lightFrameCount) & 0xf) == 0) {
+#else
             } else if (firstSee || ((static_cast<int32_t>(light->handle) ^ lightFrameCount) & 0xf) == 0) {
+#endif
                 CheckResult hit;
                 visible = !world || !world->bspLineCheck(hit, actorLocation, actor::Location(light), {});
                 if (visible && firstSee) {
@@ -3760,32 +3764,32 @@ namespace dx {
             UObject* skin = nullptr;
             UObject* tex = nullptr;
             uint8_t style = 0;
-            int32_t seqIdx = -1;
+            bool unlit = false;
+            uint32_t seqIdx = 0;
             int32_t qFrame = 0;
-            Vector ambient {};
+            GpuMeshUniforms baseUniforms {};
             std::vector<ProxyFastGroup> groups;
         };
         static ProxyFastCache proxyCache;
         bool unlitActorEarly = actor::bUnlit(actor) != 0;
-        if (canCacheStatic && unlitActorEarly && actor == lightActor && dx::gxm::inOffscreenScene()) {
+        if (canCacheStatic && actor == lightActor && dx::gxm::inOffscreenScene()) {
             int32_t qf = static_cast<int32_t>(std::lround(animState.frame * 64.0f));
             if (proxyCache.frame == sceneFrame && proxyCache.actor == actor && proxyCache.mesh == mesh
                 && proxyCache.skin == actor::Skin(actor) && proxyCache.tex == actor::Texture(actor)
-                && proxyCache.style == actor::Style(actor) && proxyCache.seqIdx == animState.sequence.index()
+                && proxyCache.style == actor::Style(actor) && proxyCache.unlit == unlitActorEarly
+                && proxyCache.seqIdx == animState.sequence.index()
                 && proxyCache.qFrame == qf && !proxyCache.groups.empty()) {
                 float scaleGlow = actor::ScaleGlow(actor);
                 uint8_t glow = actor::AmbientGlow(actor);
                 float clampedGlow = std::clamp(0.5f * scaleGlow + static_cast<float>(glow) / 256.0f, 0.0f, 1.0f);
-                GpuMeshUniforms u {};
+                GpuMeshUniforms u = proxyCache.baseUniforms;
                 u.origin[0] = transform.origin.x; u.origin[1] = transform.origin.y; u.origin[2] = transform.origin.z;
                 u.xAxis[0] = transform.x.x; u.xAxis[1] = transform.x.y; u.xAxis[2] = transform.x.z;
                 u.yAxis[0] = transform.y.x; u.yAxis[1] = transform.y.y; u.yAxis[2] = transform.y.z;
                 u.zAxis[0] = transform.z.x; u.zAxis[1] = transform.z.y; u.zAxis[2] = transform.z.z;
                 u.eye[0] = view.location.x; u.eye[1] = view.location.y; u.eye[2] = view.location.z;
-                u.ambient[0] = proxyCache.ambient.x; u.ambient[1] = proxyCache.ambient.y; u.ambient[2] = proxyCache.ambient.z;
                 u.params[0] = 1.4f * scaleGlow;
                 u.params[1] = clampedGlow;
-                u.lightCount = 0;
                 for (const ProxyFastGroup& pg : proxyCache.groups) {
                     u.params[2] = pg.param2;
                     u.params[3] = pg.param3;
@@ -3801,6 +3805,92 @@ namespace dx {
                 return true;
             }
         }
+
+#ifdef DX_VITA_GXM
+        // Per-actor static mesh fast-cache: skips gpuMeshCache lookup, zone/ambient, skin/texture resolution,
+        // and light selection for stationary/static meshes (90%+ hit rate at Castle Clinton & Battery Park).
+        UObject* playerActorEarly = World::current ? World::current->player() : nullptr;
+        bool isPlayerEarly = (lightActor == playerActorEarly);
+        UTexture* matrixEarly = matrixTexture(playerActorEarly);
+        MeshDrawCache* fastCachePtr = nullptr;
+        int32_t fastQFrame = 0;
+        if (canCacheStatic && !isPlayerEarly && !matrixEarly && dx::gxm::inOffscreenScene()) {
+            fastCachePtr = &meshDrawCaches[{ actor, mesh, lightActor }];
+            MeshDrawCache& fc = *fastCachePtr;
+            fastQFrame = static_cast<int32_t>(std::lround(animState.frame * 64.0f));
+            uint8_t glowEarly = actor::AmbientGlow(actor);
+            if (fc.gpuFastFrame != 0 && !fc.gpuFastProcedural && !fc.gpuFastGroups.empty() && glowEarly != 255
+                && fc.gpuFastSeqIdx == animState.sequence.index() && fc.gpuFastQFrame == fastQFrame
+                && fc.gpuFastSkin == actor::Skin(actor) && fc.gpuFastTex == actor::Texture(actor)
+                && fc.gpuFastStyle == actor::Style(actor) && fc.gpuFastUnlit == unlitActorEarly) {
+                Vector lightPosEarly = actor::Location(lightActor);
+                bool nearDynEarly = nearDynamicLight(lightPosEarly);
+                uint64_t maxFastAge = nearDynEarly ? (3u + (static_cast<uint64_t>(actor->handle) & 1u)) : 12u;
+                if ((sceneFrame - fc.gpuFastFrame < maxFastAge)
+                    && (unlitActorEarly || (lightPosEarly - fc.lightLoc).sizeSquared() < 48.0f * 48.0f)) {
+                    bool lightsValid = true;
+                    if (!unlitActorEarly && renderMode != RenderMode::Unlit) {
+                        for (size_t li = 0; li < fc.lights.actors.size(); li++) {
+                            UObject* l = fc.lights.actors[li];
+                            if (!l || l->destroyed || actor::LightType(l) == 0 || actor::LightBrightness(l) == 0) {
+                                lightsValid = false;
+                                break;
+                            }
+                            if (!actor::bStatic(l) || actor::bDynamicLight(l)) {
+                                auto lit = lightIndex.find(l);
+                                if (lit != lightIndex.end()) {
+                                    const PreparedLight& p = lightPrepared[lit->second];
+                                    const Vector& c = lightColors[lit->second];
+                                    if (li < 4 && p.radius > 0.0f) {
+                                        fc.gpuFastUniforms.lightPos[li * 4 + 0] = p.location.x;
+                                        fc.gpuFastUniforms.lightPos[li * 4 + 1] = p.location.y;
+                                        fc.gpuFastUniforms.lightPos[li * 4 + 2] = p.location.z;
+                                        fc.gpuFastUniforms.lightPos[li * 4 + 3] = 1.0f / p.radius;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 0] = c.x;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 1] = c.y;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 2] = c.z;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 3] = p.radius * p.radius;
+                                        fc.gpuFastUniforms.lightSpot[li * 4 + 0] = p.spotDirection.x;
+                                        fc.gpuFastUniforms.lightSpot[li * 4 + 1] = p.spotDirection.y;
+                                        fc.gpuFastUniforms.lightSpot[li * 4 + 2] = p.spotDirection.z;
+                                        fc.gpuFastUniforms.lightSpot[li * 4 + 3] = p.outer;
+                                    }
+                                } else {
+                                    lightsValid = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (lightsValid) {
+                        float scaleGlow = actor::ScaleGlow(actor);
+                        float clampedGlow = std::clamp(0.5f * scaleGlow + static_cast<float>(glowEarly) / 256.0f, 0.0f, 1.0f);
+                        GpuMeshUniforms u = fc.gpuFastUniforms;
+                        u.origin[0] = transform.origin.x; u.origin[1] = transform.origin.y; u.origin[2] = transform.origin.z;
+                        u.xAxis[0] = transform.x.x; u.xAxis[1] = transform.x.y; u.xAxis[2] = transform.x.z;
+                        u.yAxis[0] = transform.y.x; u.yAxis[1] = transform.y.y; u.yAxis[2] = transform.y.z;
+                        u.zAxis[0] = transform.z.x; u.zAxis[1] = transform.z.y; u.zAxis[2] = transform.z.z;
+                        u.eye[0] = view.location.x; u.eye[1] = view.location.y; u.eye[2] = view.location.z;
+                        u.params[0] = 1.4f * scaleGlow;
+                        u.params[1] = clampedGlow;
+                        for (const GpuStaticFastGroup& fg : fc.gpuFastGroups) {
+                            u.params[2] = fg.param2;
+                            u.params[3] = fg.param3;
+                            if (fg.translucent) {
+                                queueTranslucentGpuMesh(fg.drawFlags, fg.texId, fg.vao, fg.count, u, nullptr);
+                            } else {
+                                uint32_t mode = (fg.drawFlags & PF_Masked) ? 3u : 0u;
+                                uint64_t drawKey = (static_cast<uint64_t>(fg.texId) << 8) | mode;
+                                gpuMeshDraws.push_back({ fg.vao, fg.count, nullptr, fg.drawFlags, fg.texId, drawKey, u });
+                            }
+                        }
+                        vitaProf.meshFastHits++;
+                        return true;
+                    }
+                }
+            }
+        }
+#endif
 
         struct GroupBuild {
             size_t texSlot = 0;
@@ -4114,7 +4204,7 @@ namespace dx {
             }
         };
 
-        bool recordProxyCache = canCacheStatic && unlitActor && actor == lightActor && dx::gxm::inOffscreenScene();
+        bool recordProxyCache = canCacheStatic && actor == lightActor && dx::gxm::inOffscreenScene();
         if (recordProxyCache) {
             proxyCache.frame = sceneFrame;
             proxyCache.actor = actor;
@@ -4122,11 +4212,27 @@ namespace dx {
             proxyCache.skin = actor::Skin(actor);
             proxyCache.tex = actor::Texture(actor);
             proxyCache.style = actor::Style(actor);
+            proxyCache.unlit = unlitActor;
             proxyCache.seqIdx = animState.sequence.index();
             proxyCache.qFrame = static_cast<int32_t>(std::lround(animState.frame * 64.0f));
-            proxyCache.ambient = ambient;
+            proxyCache.baseUniforms = u;
             proxyCache.groups.clear();
         }
+#ifdef DX_VITA_GXM
+        bool recordActorFast = fastCachePtr != nullptr && glow != 255;
+        if (recordActorFast) {
+            fastCachePtr->gpuFastFrame = sceneFrame;
+            fastCachePtr->gpuFastSeqIdx = animState.sequence.index();
+            fastCachePtr->gpuFastQFrame = fastQFrame;
+            fastCachePtr->gpuFastSkin = actor::Skin(actor);
+            fastCachePtr->gpuFastTex = actor::Texture(actor);
+            fastCachePtr->gpuFastStyle = actor::Style(actor);
+            fastCachePtr->gpuFastUnlit = unlitActor;
+            fastCachePtr->gpuFastProcedural = false;
+            fastCachePtr->gpuFastUniforms = u;
+            fastCachePtr->gpuFastGroups.clear();
+        }
+#endif
         for (const LocalGroupRef& g : localGroups) {
             if (g.texSlot >= environmentSlot) {
                 continue;
@@ -4164,6 +4270,14 @@ namespace dx {
             if (recordProxyCache && !g.dynVerts) {
                 proxyCache.groups.push_back({ g.vao, g.count, drawFlags, info->id, translucent, u.params[2], u.params[3] });
             }
+#ifdef DX_VITA_GXM
+            if (recordActorFast && !g.dynVerts) {
+                if (info->procedural || (skins[slot] && texture::AnimNext(skins[slot]))) {
+                    fastCachePtr->gpuFastProcedural = true;
+                }
+                fastCachePtr->gpuFastGroups.push_back({ g.vao, g.count, drawFlags, info->id, translucent, u.params[2], u.params[3] });
+            }
+#endif
             if (translucent) {
                 queueTranslucentGpuMesh(drawFlags, info->id, g.vao, g.count, u, g.dynVerts);
             } else {
@@ -5755,6 +5869,25 @@ namespace dx {
                     if (cache.lodTriangles) {
                         cache.triangles.swap(lodTriangles);
                     }
+                } else {
+                    cache.transform = job.transform;
+                    if (job.needSpecialWorld && job.lodMesh && !job.lodMesh->specialFaces.empty()) {
+                        const std::vector<Vector>& lpCur = cache.localPose;
+                        if (cache.world.size() < lpCur.size()) {
+                            cache.world.resize(lpCur.size());
+                        }
+                        const MeshFace& face = job.lodMesh->specialFaces.front();
+                        for (int i = 0; i < 3; i++) {
+                            size_t vi = face.wedge[i];
+                            if (!job.lodMesh->remapAnimVerts.empty() && vi < job.lodMesh->remapAnimVerts.size()) {
+                                vi = job.lodMesh->remapAnimVerts[vi];
+                            }
+                            if (vi < lpCur.size()) {
+                                const Vector& p = lpCur[vi];
+                                cache.world[vi] = job.transform.origin + job.transform.x * p.x + job.transform.y * p.y + job.transform.z * p.z;
+                            }
+                        }
+                    }
                 }
                 const std::vector<MeshTriangle>* triangleSource = cache.lodTriangles ? &cache.triangles : job.baseTriangles;
                 const std::vector<Vector>& lp = cache.localPose;
@@ -5810,12 +5943,15 @@ namespace dx {
                         groupNumber = usedGroups;
                     }
                     std::vector<GLVertex>& out = cache.groups[groupNumber - 1].vertices;
+                    if (out.capacity() < triangleSource->size() * 3) {
+                        out.reserve(triangleSource->size() * 3);
+                    }
                     for (int i = 0; i < 3; i++) {
                         size_t index = static_cast<size_t>(triangle.vertex[i]);
                         if (index >= lp.size()) {
                             break;
                         }
-                        GLVertex vertex;
+                        GLVertex& vertex = out.emplace_back();
                         vertex.x = lp[index].x;
                         vertex.y = lp[index].y;
                         vertex.z = lp[index].z;
@@ -5827,7 +5963,6 @@ namespace dx {
                         vertex.u = triangle.u[i] / 256.0f;
                         vertex.v = triangle.v[i] / 256.0f;
                         vertex.r = vertex.g = vertex.b = vertex.a = 1.0f;
-                        out.push_back(vertex);
                     }
                 }
                 for (size_t gi = 0; gi < usedGroups; gi++) {
@@ -6106,10 +6241,11 @@ namespace dx {
                 continue;
             }
             MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, actor }];
-            bool sameGeometry = cache.valid && sameVector(cache.transform.origin, transform.origin) && sameVector(cache.transform.x, transform.x) && sameVector(cache.transform.y, transform.y) && sameVector(cache.transform.z, transform.z) && cache.sequence == animState.sequence && cache.frame == animState.frame;
-            for (int slot = 0; slot < 4 && sameGeometry; slot++) {
-                sameGeometry = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
+            bool sameAnim = cache.valid && cache.sequence == animState.sequence && cache.frame == animState.frame;
+            for (int slot = 0; slot < 4 && sameAnim; slot++) {
+                sameAnim = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
             }
+            bool sameGeometry = sameAnim && sameVector(cache.transform.origin, transform.origin) && sameVector(cache.transform.x, transform.x) && sameVector(cache.transform.y, transform.y) && sameVector(cache.transform.z, transform.z);
             ULodMesh* lodMesh = cast<ULodMesh>(mesh);
             bool doLod = lodMesh && lodMesh->lodStrength != 0.0f && !lodMesh->collapsePointThus.empty();
             bool doMorph = false;
@@ -6153,22 +6289,25 @@ namespace dx {
                     continue;
                 }
             }
-            if (sameGeometry) {
-                if ((cache.lodTarget < 0.0f) != (targetSubset < 0.0f)
-                    || (targetSubset >= 0.0f && std::abs(cache.lodTarget - targetSubset) > std::max(12.0f, targetSubset * 0.2f))) {
-                    sameGeometry = false;
-                }
+            bool lodOk = (cache.lodTarget < 0.0f) == (targetSubset < 0.0f)
+                && (targetSubset < 0.0f || std::abs(cache.lodTarget - targetSubset) <= std::max(12.0f, targetSubset * 0.2f));
+            if (sameGeometry && !lodOk) {
+                sameGeometry = false;
             }
             bool envCacheOk = !cache.hasEnv || (view.location - cache.eye).sizeSquared() < 64.0f || (sceneFrame - cache.cachedFrame < 4);
             uint64_t maxCacheAge = cache.staticHits >= 2 ? 300 : 30;
             if (sameGeometry && cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < (nearDynamicLight(actor::Location(actor)) ? 4u : maxCacheAge))) {
                 continue;
             }
+            bool reuseGpuLocalPose = false;
+#ifdef DX_VITA_GXM
+            reuseGpuLocalPose = cache.gpuLocal && sameAnim && lodOk && !cache.localPose.empty();
+#endif
             if (std::find(usedDrawCaches.begin(), usedDrawCaches.end(), &cache) != usedDrawCaches.end()) {
                 continue;
             }
             MeshPoseCaches* pc = nullptr;
-            if (!sameGeometry) {
+            if (!sameGeometry && !reuseGpuLocalPose) {
                 pc = &poseCaches[{ animSource, mesh }];
                 if (std::find(usedPoseCaches.begin(), usedPoseCaches.end(), pc) != usedPoseCaches.end()) {
                     continue;
@@ -6227,7 +6366,7 @@ namespace dx {
             job.baseTriangles = &meshTriangles(mesh);
             job.animState = animState;
             job.transform = transform;
-            job.needPose = !sameGeometry;
+            job.needPose = !sameGeometry && !reuseGpuLocalPose;
             job.doLod = doLod;
             job.doMorph = doMorph;
             job.targetSubset = targetSubset;

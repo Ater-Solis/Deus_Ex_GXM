@@ -269,6 +269,17 @@ namespace dx {
             std::vector<Vector> colors;
         };
 
+#ifdef DX_VITA_GXM
+        struct GpuStaticFastGroup {
+            uint32_t vao = 0;
+            int32_t count = 0;
+            uint32_t drawFlags = 0;
+            uint32_t texId = 0;
+            bool translucent = false;
+            float param2 = 0.0f;
+            float param3 = 0.0f;
+        };
+#endif
         struct MeshDrawCache {
             bool valid = false;
             bool cacheable = false;
@@ -309,6 +320,18 @@ namespace dx {
             Vector eye;
             LightState lights;
             std::vector<EmittedGroup> groups;
+#ifdef DX_VITA_GXM
+            uint64_t gpuFastFrame = 0;
+            uint32_t gpuFastSeqIdx = 0;
+            int32_t gpuFastQFrame = 0;
+            UObject* gpuFastSkin = nullptr;
+            UObject* gpuFastTex = nullptr;
+            uint8_t gpuFastStyle = 0;
+            bool gpuFastUnlit = false;
+            bool gpuFastProcedural = false;
+            GpuMeshUniforms gpuFastUniforms {};
+            std::vector<GpuStaticFastGroup> gpuFastGroups;
+#endif
         };
 
         struct BrushDrawCache {
@@ -502,9 +525,23 @@ namespace dx {
         std::vector<const GLTextureInfo*> scratchSlotInfo;
         std::vector<uint32_t> scratchSlotFlags;
         std::vector<size_t> scratchSlotGroups;
+        struct PoseCacheKeyHash {
+            size_t operator()(const std::pair<UObject*, UMesh*>& k) const
+            {
+                return (reinterpret_cast<uintptr_t>(k.first) >> 4) ^ ((reinterpret_cast<uintptr_t>(k.second) >> 4) * 2654435761u);
+            }
+        };
+        struct MeshDrawKeyHash {
+            size_t operator()(const std::tuple<UObject*, UMesh*, UObject*>& k) const
+            {
+                return (reinterpret_cast<uintptr_t>(std::get<0>(k)) >> 4)
+                    ^ ((reinterpret_cast<uintptr_t>(std::get<1>(k)) >> 4) * 2654435761u)
+                    ^ ((reinterpret_cast<uintptr_t>(std::get<2>(k)) >> 4) * 40503u);
+            }
+        };
         std::unordered_map<UMesh*, std::vector<MeshTriangle>> triangleCache;
-        std::map<std::pair<UObject*, UMesh*>, MeshPoseCaches> poseCaches;
-        std::map<std::tuple<UObject*, UMesh*, UObject*>, MeshDrawCache> meshDrawCaches;
+        std::unordered_map<std::pair<UObject*, UMesh*>, MeshPoseCaches, PoseCacheKeyHash> poseCaches;
+        std::unordered_map<std::tuple<UObject*, UMesh*, UObject*>, MeshDrawCache, MeshDrawKeyHash> meshDrawCaches;
         std::unordered_map<UObject*, BrushDrawCache> brushDrawCaches;
         std::vector<MirrorSurface> moverMirrors;
         std::unordered_map<UObject*, OcclusionState> occlusion;
