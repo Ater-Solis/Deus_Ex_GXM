@@ -58,6 +58,7 @@ namespace dx::gxm {
     bool initialize();
     void shutdown();
     void swapBuffers(bool imeActive);
+    void presentLoadingScreen(const char* title, const char* subtitle, float progress);
 
     SceGxmContext* context();
     SceGxmShaderPatcher* shaderPatcher();

@@ -787,9 +787,8 @@ namespace dx {
                 if (linker.file().resident()) {
                     readSpan = linker.file().data();
                 } else {
-                    bool isLazyResource = (dynamic_cast<UTexture*>(object) != nullptr || dynamic_cast<USound*>(object) != nullptr || dynamic_cast<UMusic*>(object) != nullptr);
                     size_t toRead = static_cast<size_t>(entry.size);
-                    if (isLazyResource && toRead > 1024) {
+                    if (toRead > 1024 && (dynamic_cast<UTexture*>(object) != nullptr || dynamic_cast<USound*>(object) != nullptr || dynamic_cast<UMusic*>(object) != nullptr)) {
                         toRead = 1024;
                         partialLazy = true;
                     }
@@ -824,14 +823,7 @@ namespace dx {
                         readTaggedProperties(object->data ? cls : nullptr, object->data, reader, linker);
                     }
                     object->serialize(reader, linker);
-#ifdef __vita__
-                    if (!partialLazy) {
-                        size_t end = static_cast<size_t>(entry.offset) + static_cast<size_t>(entry.size);
-                        if (reader.tell() != end && typeid(*object) != typeid(UObject)) {
-                            registry().loadMismatches.push_back(object->fullName() + " consumed " + std::to_string(reader.tell() - static_cast<size_t>(entry.offset)) + " of " + std::to_string(entry.size));
-                        }
-                    }
-#else
+#ifndef __vita__
                     size_t end = static_cast<size_t>(entry.offset) + static_cast<size_t>(entry.size);
                     if (reader.tell() != end && typeid(*object) != typeid(UObject)) {
                         registry().loadMismatches.push_back(object->fullName() + " consumed " + std::to_string(reader.tell() - static_cast<size_t>(entry.offset)) + " of " + std::to_string(entry.size));
@@ -1365,9 +1357,11 @@ namespace dx {
                     reader.seek(start + size);
                     continue;
                 }
-                for (auto it = structType->properties.rbegin(); it != structType->properties.rend(); ++it) {
-                    if ((*it)->name == propertyName) {
-                        if (tagType != PropertyType::Struct || (*it)->type == PropType::Struct) {
+                property = structType->findProperty(propertyName);
+                if (property && tagType == PropertyType::Struct && property->type != PropType::Struct) {
+                    property = nullptr;
+                    for (auto it = structType->properties.rbegin(); it != structType->properties.rend(); ++it) {
+                        if ((*it)->name == propertyName && (*it)->type == PropType::Struct) {
                             property = *it;
                             break;
                         }

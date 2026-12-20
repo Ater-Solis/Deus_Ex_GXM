@@ -1312,6 +1312,226 @@ namespace dx::gxm {
         flushDeferredFrees();
     }
 
+    namespace {
+        inline uint32_t rgba32(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255)
+        {
+            return static_cast<uint32_t>(r)
+                | (static_cast<uint32_t>(g) << 8)
+                | (static_cast<uint32_t>(b) << 16)
+                | (static_cast<uint32_t>(a) << 24);
+        }
+
+        // Compact 5x7 uppercase/numeric/punctuation bitmap font (7 rows, MSB = bit 4)
+        const uint8_t* loadingGlyph(char c)
+        {
+            if (c >= 'a' && c <= 'z') {
+                c = static_cast<char>(c - ('a' - 'A'));
+            }
+            static constexpr uint8_t kSpace[7] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            static constexpr uint8_t kDot[7]   = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C };
+            static constexpr uint8_t kDash[7]  = { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 };
+            static constexpr uint8_t kColon[7] = { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 };
+            static constexpr uint8_t kSlash[7] = { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 };
+            static constexpr uint8_t kPct[7]   = { 0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13 };
+            static constexpr uint8_t kAmp[7]   = { 0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D };
+            static constexpr uint8_t kApos[7]  = { 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 };
+            static constexpr uint8_t kBang[7]  = { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 };
+            static constexpr uint8_t kUnder[7] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F };
+            static constexpr uint8_t kDigits[10][7] = {
+                { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E }, // 0
+                { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E }, // 1
+                { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F }, // 2
+                { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E }, // 3
+                { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 }, // 4
+                { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E }, // 5
+                { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E }, // 6
+                { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 }, // 7
+                { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E }, // 8
+                { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C }, // 9
+            };
+            static constexpr uint8_t kLetters[26][7] = {
+                { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, // A
+                { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E }, // B
+                { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E }, // C
+                { 0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C }, // D
+                { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F }, // E
+                { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 }, // F
+                { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F }, // G
+                { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, // H
+                { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E }, // I
+                { 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C }, // J
+                { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 }, // K
+                { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F }, // L
+                { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 }, // M
+                { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 }, // N
+                { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, // O
+                { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 }, // P
+                { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D }, // Q
+                { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 }, // R
+                { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E }, // S
+                { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 }, // T
+                { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, // U
+                { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 }, // V
+                { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 }, // W
+                { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 }, // X
+                { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 }, // Y
+                { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F }, // Z
+            };
+            if (c >= 'A' && c <= 'Z') {
+                return kLetters[c - 'A'];
+            }
+            if (c >= '0' && c <= '9') {
+                return kDigits[c - '0'];
+            }
+            switch (c) {
+            case '.': return kDot;
+            case '-': return kDash;
+            case ':': return kColon;
+            case '/': return kSlash;
+            case '%': return kPct;
+            case '&': return kAmp;
+            case '\'': return kApos;
+            case '!': return kBang;
+            case '_': return kUnder;
+            default: return kSpace;
+            }
+        }
+
+        void fillRectFb(uint32_t* fb, int x, int y, int w, int h, uint32_t col)
+        {
+            int x0 = std::max(0, x);
+            int y0 = std::max(0, y);
+            int x1 = std::min(DisplayWidth, x + w);
+            int y1 = std::min(DisplayHeight, y + h);
+            for (int py = y0; py < y1; py++) {
+                uint32_t* row = fb + static_cast<size_t>(py) * static_cast<size_t>(DisplayStride);
+                for (int px = x0; px < x1; px++) {
+                    row[px] = col;
+                }
+            }
+        }
+
+        void drawTextCenteredFb(uint32_t* fb, int centerX, int y, const char* text, int scale, uint32_t col, uint32_t shadowCol)
+        {
+            if (!text || !text[0]) {
+                return;
+            }
+            int len = static_cast<int>(std::strlen(text));
+            int adv = 6 * scale;
+            int totalW = len * adv - scale;
+            int startX = centerX - totalW / 2;
+            for (int i = 0; i < len; i++) {
+                const uint8_t* glyph = loadingGlyph(text[i]);
+                int gx = startX + i * adv;
+                for (int r = 0; r < 7; r++) {
+                    uint8_t bits = glyph[r];
+                    for (int c = 0; c < 5; c++) {
+                        if (bits & (1u << (4 - c))) {
+                            if (shadowCol != 0) {
+                                fillRectFb(fb, gx + c * scale + 2, y + r * scale + 2, scale, scale, shadowCol);
+                            }
+                            fillRectFb(fb, gx + c * scale, y + r * scale, scale, scale, col);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void presentLoadingScreen(const char* title, const char* subtitle, float progress)
+    {
+        if (!initialized) {
+            return;
+        }
+        endCurrentScene();
+        sceGxmFinish(gxmCtx);
+        sceGxmDisplayQueueFinish();
+
+        uint32_t* fb = static_cast<uint32_t*>(displayColorMem[backBufferIndex].base);
+        if (!fb) {
+            return;
+        }
+
+        // Deep Deus Ex navy-black background with subtle scanlines and faint tech grid
+        const uint32_t bgEven = rgba32(5, 11, 20);
+        const uint32_t bgOdd  = rgba32(3, 8, 15);
+        const uint32_t gridCol = rgba32(9, 24, 38);
+        for (int y = 0; y < DisplayHeight; y++) {
+            uint32_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(DisplayStride);
+            bool hGrid = (y % 32) == 0;
+            uint32_t base = hGrid ? gridCol : ((y & 1) ? bgOdd : bgEven);
+            for (int x = 0; x < DisplayWidth; x++) {
+                row[x] = (!hGrid && (x % 32) == 0) ? gridCol : base;
+            }
+        }
+
+        // Centered UNATCO terminal frame
+        const int px = 140;
+        const int py = 142;
+        const int pw = 680;
+        const int ph = 260;
+        const uint32_t panelBg     = rgba32(8, 20, 34);
+        const uint32_t borderCol   = rgba32(28, 108, 142);
+        const uint32_t cornerCol   = rgba32(84, 224, 255);
+        const uint32_t dividerCol  = rgba32(22, 82, 112);
+
+        fillRectFb(fb, px, py, pw, ph, panelBg);
+        // Thin outer border
+        fillRectFb(fb, px, py, pw, 2, borderCol);
+        fillRectFb(fb, px, py + ph - 2, pw, 2, borderCol);
+        fillRectFb(fb, px, py, 2, ph, borderCol);
+        fillRectFb(fb, px + pw - 2, py, 2, ph, borderCol);
+        // Bright cyan corner L-brackets
+        const int br = 22;
+        fillRectFb(fb, px - 2, py - 2, br, 3, cornerCol);
+        fillRectFb(fb, px - 2, py - 2, 3, br, cornerCol);
+        fillRectFb(fb, px + pw - br + 2, py - 2, br, 3, cornerCol);
+        fillRectFb(fb, px + pw - 1, py - 2, 3, br, cornerCol);
+        fillRectFb(fb, px - 2, py + ph - 1, br, 3, cornerCol);
+        fillRectFb(fb, px - 2, py + ph - br + 2, 3, br, cornerCol);
+        fillRectFb(fb, px + pw - br + 2, py + ph - 1, br, 3, cornerCol);
+        fillRectFb(fb, px + pw - 1, py + ph - br + 2, 3, br, cornerCol);
+
+        // Header: DEUS EX
+        drawTextCenteredFb(fb, DisplayWidth / 2, py + 24, "DEUS EX", 4, rgba32(104, 232, 255), rgba32(4, 10, 18));
+        fillRectFb(fb, px + 40, py + 66, pw - 80, 2, dividerCol);
+
+        // Status title & subtitle
+        const char* safeTitle = (title && title[0]) ? title : "LOADING";
+        const char* safeSub   = (subtitle && subtitle[0]) ? subtitle : "PLEASE WAIT...";
+        drawTextCenteredFb(fb, DisplayWidth / 2, py + 92, safeTitle, 2, rgba32(225, 246, 255), rgba32(4, 10, 18));
+        drawTextCenteredFb(fb, DisplayWidth / 2, py + 124, safeSub, 2, rgba32(110, 194, 224), rgba32(4, 10, 18));
+
+        // Progress bar
+        float clamped = std::clamp(progress, 0.0f, 1.0f);
+        const int bx = px + 50;
+        const int by = py + 172;
+        const int bw = pw - 100;
+        const int bh = 22;
+        fillRectFb(fb, bx - 2, by - 2, bw + 4, bh + 4, borderCol);
+        fillRectFb(fb, bx, by, bw, bh, rgba32(5, 13, 24));
+        int fillW = static_cast<int>(static_cast<float>(bw - 4) * clamped + 0.5f);
+        if (fillW > 0) {
+            fillRectFb(fb, bx + 2, by + 2, fillW, bh - 4, rgba32(42, 188, 232));
+            fillRectFb(fb, bx + 2, by + 2, fillW, 3, rgba32(148, 242, 255));
+        }
+
+        // Percentage label
+        char pctBuf[16];
+        std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(clamped * 100.0f + 0.5f));
+        drawTextCenteredFb(fb, DisplayWidth / 2, py + 212, pctBuf, 2, rgba32(150, 226, 248), rgba32(4, 10, 18));
+
+        SceDisplayFrameBuf framebuf {};
+        framebuf.size = sizeof(framebuf);
+        framebuf.base = fb;
+        framebuf.pitch = DisplayStride;
+        framebuf.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
+        framebuf.width = DisplayWidth;
+        framebuf.height = DisplayHeight;
+        sceDisplaySetFrameBuf(&framebuf, SCE_DISPLAY_SETBUF_NEXTFRAME);
+        sceDisplayWaitVblankStart();
+    }
+
     SceGxmVertexProgram* getVertexProgram(int32_t variant)
     {
         return vertPrograms[vertIndexForVariant(variant)];

@@ -416,6 +416,7 @@ namespace dx {
     {
         if (propertyIndexSize != properties.size() || propertyIndexData != properties.data()) {
             propertyIndex.clear();
+            propertyIndex.reserve(properties.size());
             for (UProperty* property : properties) {
                 propertyIndex[property->name] = property;
             }
@@ -470,7 +471,10 @@ namespace dx {
             std::memcpy(destination, source, size);
             return;
         }
-        for (UProperty* property : properties) {
+        for (const auto& [off, len] : podSpans) {
+            std::memcpy(destination + off, source + off, len);
+        }
+        for (UProperty* property : constructed) {
             property->copyAll(destination + property->offset, source + property->offset);
         }
     }
@@ -525,10 +529,19 @@ namespace dx {
         size = alignUp(size, alignment);
 
         constructed.clear();
+        podSpans.clear();
+        size_t cursor = 0;
         for (UProperty* property : properties) {
             if (property->needsConstruct()) {
+                if (property->offset > cursor) {
+                    podSpans.emplace_back(cursor, property->offset - cursor);
+                }
+                cursor = property->offset + property->totalSize();
                 constructed.push_back(property);
             }
+        }
+        if (!constructed.empty() && size > cursor) {
+            podSpans.emplace_back(cursor, size - cursor);
         }
 
         if (UFunction* function = cast<UFunction>(this)) {

@@ -1027,9 +1027,15 @@ namespace {
 #ifdef __vita__
             std::string rootPath = dx::config::findGameRoot(DEUSEX_GAME_DATA).string();
             vitaLog("Game::start: root=%s\n", rootPath.c_str());
+#ifdef DX_VITA_GXM
+            dx::gxm::presentLoadingScreen("INITIALIZING ENGINE", "LOADING CORE PACKAGES...", 0.15f);
+#endif
             dx::engine::initialize(rootPath);
             vitaLog("Game::start: engine::initialize ok\n");
             vitaLogMem("after engine::initialize");
+#ifdef DX_VITA_GXM
+            dx::gxm::presentLoadingScreen("INITIALIZING ENGINE", "LOADING AUDIO & RENDERER...", 0.65f);
+#endif
             dx::audio::initialize();
             vitaLog("Game::start: audio::initialize ok\n");
             dx::audio::setLightRandom(dx::lightRandomBase);
@@ -1278,6 +1284,39 @@ namespace {
             } else if (world && world->netMode == dx::NM_Standalone) {
                 dx::savegame::storeDepartingLevel(*world, target);
             }
+#ifdef DX_VITA_GXM
+            std::string loadScreenTitle;
+            bool isMenuMap = false;
+            {
+                std::string mapName = dx::savegame::mapBaseName(target);
+                std::string lowerMap = mapName;
+                for (char& ch : lowerMap) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                isMenuMap = (lowerMap == "dx" || lowerMap == "dxonly");
+                if (isMenuMap) {
+                    loadScreenTitle = "LOADING MAIN MENU";
+                } else if (loading) {
+                    loadScreenTitle = "LOADING SAVE GAME";
+                } else {
+                    std::string pretty = mapName;
+                    for (char& ch : pretty) {
+                        if (ch == '_') {
+                            ch = ' ';
+                        } else {
+                            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        }
+                    }
+                    if (pretty.size() > 28) {
+                        pretty.resize(28);
+                    }
+                    loadScreenTitle = pretty.empty() ? "LOADING LEVEL" : ("LOADING " + pretty);
+                }
+                dx::gxm::presentLoadingScreen(loadScreenTitle.c_str(),
+                    isMenuMap ? "PREPARING INTERFACE..." : "LOADING LEVEL DATA...",
+                    isMenuMap ? 0.80f : 0.15f);
+            }
+#endif
             if ((loading || world) && netMode == dx::NM_Standalone) {
                 dx::savegame::selectLevel(target);
             }
@@ -1392,6 +1431,11 @@ namespace {
             }
 #ifdef __vita__
             vitaLog("openMap: world->loadMap OK (%u actors)\n", static_cast<unsigned>(world->actors.size()));
+#ifdef DX_VITA_GXM
+            dx::gxm::presentLoadingScreen(loadScreenTitle.c_str(),
+                isMenuMap ? "STARTING MENU..." : "PREWARMING ASSETS & AUDIO...",
+                isMenuMap ? 0.92f : 0.55f);
+#endif
             if (world->actors.size() < 256) {
                 renderer->prewarmTextures(world->actors);
             }
@@ -1474,6 +1518,11 @@ namespace {
             if (netMode == dx::NM_Client) {
                 driver->join(joinOptions);
             }
+#ifdef DX_VITA_GXM
+            if (!isMenuMap) {
+                dx::gxm::presentLoadingScreen(loadScreenTitle.c_str(), "BUILDING LIGHTMAPS & GEOMETRY...", 0.85f);
+            }
+#endif
             return true;
         }
 
@@ -3091,6 +3140,7 @@ int main(int argc, char** argv)
         return 1;
     }
     vitaLog("[GXM] native sceGxm initialized (960x544 display, 960x544 native 3D RT)\n");
+    dx::gxm::presentLoadingScreen("DEUS EX", "STARTING SYSTEM...", 0.05f);
 #else
     vglUseTripleBuffering(GL_TRUE);
     vglWaitVblankStart(GL_FALSE);

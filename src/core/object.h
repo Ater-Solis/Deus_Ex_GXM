@@ -168,6 +168,7 @@ namespace dx {
         std::vector<uint8_t> script;
         std::vector<UProperty*> properties;
         std::vector<UProperty*> constructed;
+        std::vector<std::pair<size_t, size_t>> podSpans;
         size_t size = 0;
         size_t alignment = 1;
         bool linked = false;
