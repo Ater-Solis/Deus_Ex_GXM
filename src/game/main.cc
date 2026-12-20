@@ -2495,16 +2495,18 @@ namespace {
                             | ((static_cast<int32_t>(flashFog.y * 16.0f) & 0xFF) << 16)
                             | ((static_cast<int32_t>(flashFog.z * 16.0f) & 0xFF) << 24);
                         bool interactiveUi = dx::extension::wantsMouse() || vitaWheelMode != 0 || vitaImeActive;
-                        bool stateChanged = (curFlashKey != hudLastFlashKey)
-                            || (curHealth != hudLastHealth)
-                            || (curEnergy != static_cast<int32_t>(hudLastEnergy))
+                        bool urgentChange = (curHealth != hudLastHealth)
                             || (curInHand != hudLastInHand)
-                            || (curFrob != hudLastFrob)
+                            || (curFrob != hudLastFrob);
+                        bool stateChanged = urgentChange
+                            || (curFlashKey != hudLastFlashKey)
+                            || (curEnergy != static_cast<int32_t>(hudLastEnergy))
                             || (vitaPrevButtons != hudLastButtons);
-                        int maxSkip = (vitaLastWorkMs > 40.0) ? 4 : ((vitaLastWorkMs > 30.0) ? 3 : ((vitaLastWorkMs > 24.0) ? 2 : 1));
+                        int maxSkip = (vitaLastWorkMs > 36.0) ? 5 : ((vitaLastWorkMs > 28.0) ? 3 : ((vitaLastWorkMs > 22.0) ? 2 : 1));
+                        bool heavyFrameDefer = (vitaLastWorkMs > 28.0) && !urgentChange && (hudSkipAge < 2);
 
                         bool hasSnap = renderer->canvas().hasHudSnapshot();
-                        if (!interactiveUi && !stateChanged && hudSkipAge < maxSkip && hasSnap) {
+                        if (!interactiveUi && hasSnap && ((!stateChanged && hudSkipAge < maxSkip) || heavyFrameDefer)) {
                             renderer->canvas().replayHudSnapshot();
                             hudSkipAge++;
                             hudCacheHits++;

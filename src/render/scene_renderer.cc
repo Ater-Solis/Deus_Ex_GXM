@@ -7900,9 +7900,10 @@ namespace dx {
             cullActorsVita(actors, view, viewActor);
         }
         auto ta1 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+        bool overlapPrepose = false;
         if (profActors && !view.isPortal) {
             if (preculled) {
-                finishPreposeActorsVita();
+                overlapPrepose = VitaPreposeState::pool().active;
             } else {
                 vitaProf.actorDrawn += static_cast<int>(candidates.size());
                 preposeActorsVita(candidates, view);
@@ -7972,18 +7973,50 @@ namespace dx {
         std::vector<UObject*>& decals = scratchDecals;
         decals.clear();
 #ifdef __vita__
-        for (UObject* actor : candidates) {
-            if (actor->isA(nameDecal)) {
-                if (!view.isPortal && view.recursion == 0) {
-                    decals.push_back(actor);
+        static std::vector<UObject*> deferredPreposed;
+        deferredPreposed.clear();
+        if (overlapPrepose) {
+            const auto& jobs = VitaPreposeState::pool().jobs;
+            auto isJobActor = [&](UObject* a) {
+                for (const auto& j : jobs) {
+                    if (j.actor == a) {
+                        return true;
+                    }
                 }
-                continue;
+                return false;
+            };
+            for (UObject* actor : candidates) {
+                if (actor->isA(nameDecal)) {
+                    if (!view.isPortal && view.recursion == 0) {
+                        decals.push_back(actor);
+                    }
+                    continue;
+                }
+                UObject* owner = actor::Owner(actor);
+                if (isJobActor(actor) || (owner && isJobActor(owner))) {
+                    deferredPreposed.push_back(actor);
+                    continue;
+                }
+                if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
+                    actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+                }
+                setActorOrder(actor, view);
+                drawActor(actor, view);
             }
-            if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
-                actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+        } else {
+            for (UObject* actor : candidates) {
+                if (actor->isA(nameDecal)) {
+                    if (!view.isPortal && view.recursion == 0) {
+                        decals.push_back(actor);
+                    }
+                    continue;
+                }
+                if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
+                    actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+                }
+                setActorOrder(actor, view);
+                drawActor(actor, view);
             }
-            setActorOrder(actor, view);
-            drawActor(actor, view);
         }
         if (!scratchIterActors.empty() && iteratorHook) {
             static const Name nameLaserEmitter("LaserEmitter");
@@ -8008,6 +8041,16 @@ namespace dx {
                     currentDistance = (actor::Location(item) - view.location).sizeSquared();
                     drawActor(item, view);
                 });
+            }
+        }
+        if (overlapPrepose) {
+            finishPreposeActorsVita();
+            for (UObject* actor : deferredPreposed) {
+                if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
+                    actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+                }
+                setActorOrder(actor, view);
+                drawActor(actor, view);
             }
         }
 #else

@@ -152,6 +152,26 @@ namespace dx {
             return p ? p->offset : 0;
         }
 
+        inline bool canPossiblySee(UObject* self, UObject* other)
+        {
+            if (!other || !actor::bDetectable(other)) {
+                return false;
+            }
+            Vector eye = actor::Location(self) + Vector { 0, 0, pawn::BaseEyeHeight(self) };
+            Vector dir = actor::Location(other) - eye;
+            double dx = static_cast<double>(dir.x);
+            double dy = static_cast<double>(dir.y);
+            double dz = static_cast<double>(dir.z);
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < 1.0) {
+                distSq = 1.0;
+            }
+            double r = static_cast<double>(actor::CollisionRadius(other));
+            double h = static_cast<double>(actor::CollisionHeight(other));
+            double size = (h * h + r * r) / distSq;
+            return size > static_cast<double>(pawn::MinAngularSize(self));
+        }
+
         // =========================================================================
         // 1. DeusEx.ScriptedPawn.CheckEnemyPresence (script=897, props=20)
         // =========================================================================
@@ -252,8 +272,11 @@ namespace dx {
                             count++;
                             const bool bPlayer = isPlayerPawn(candidate);
                             if ((bPlayer && bCheckPlayer) || (!bPlayer && bCheckOther)) {
-                                float visArg = callFloatObj(self, nameComputeVis, candidate);
-                                float visibility = aiCanSee(self, candidate, visArg, true, true, true, true);
+                                float visibility = 0.0f;
+                                if (canPossiblySee(self, candidate)) {
+                                    float visArg = callFloatObj(self, nameComputeVis, candidate);
+                                    visibility = aiCanSee(self, candidate, visArg, true, true, true, true);
+                                }
                                 if (visibility > 0.0f) {
                                     if (bPotentialEnemy) {
                                         vm::Call(self, nameIncreaseAgit).obj(candidate).f(1.0f).run();
@@ -404,10 +427,12 @@ namespace dx {
                 if (!callGetCarcassData(body)) {
                     continue;
                 }
-                float visArg = callFloatObj(self, nameComputeVis, body);
-                float visibility = aiCanSee(self, body, visArg, true, true, true, true);
-                if (visibility > 0.0f) {
-                    carcass = body;
+                if (canPossiblySee(self, body)) {
+                    float visArg = callFloatObj(self, nameComputeVis, body);
+                    float visibility = aiCanSee(self, body, visArg, true, true, true, true);
+                    if (visibility > 0.0f) {
+                        carcass = body;
+                    }
                 }
                 break;
             }
@@ -416,7 +441,7 @@ namespace dx {
                 UObject* player = dynCast(getPlayerPawn(), engineClasses().deusExPlayer);
                 if (player) {
                     if ((actor::Location(player) - actor::Location(self)).sizeSquared() < maxCarcassDistSq) {
-                        if (callGetCarcassData(player)) {
+                        if (callGetCarcassData(player) && canPossiblySee(self, player)) {
                             float visArg = callFloatObj(self, nameComputeVis, player);
                             float visibility = aiCanSee(self, player, visArg, true, true, true, true);
                             if (visibility > 0.0f) {
@@ -1103,35 +1128,14 @@ namespace dx {
         // =========================================================================
         // 11. DeusEx.ScriptedPawn.AISafeToShoot (script=475, props=13)
         // =========================================================================
-        void aotScriptedPawnAISafeToShoot(UObject* self, uint8_t* locals, Frame& frame)
+        bool aiSafeToShootImpl(UObject* self, UObject*& hitActorOut, const Vector& traceEnd, const Vector& traceStart, const Vector& extent, bool bIgnoreLevel)
         {
-            static bool layoutInit = false;
-            static size_t offHitActor = 0;
-            static size_t offTraceEnd = 0;
-            static size_t offTraceStart = 0;
-            static size_t offExtent = 0;
-            static size_t offIgnoreLevel = 0;
-            static size_t offReturn = 0;
             static UClass* dxDecoClass = nullptr;
             static UClass* dxMoverClass = nullptr;
-            if (__builtin_expect(!layoutInit, 0)) {
-                UFunction* fn = static_cast<UFunction*>(frame.node);
-                offHitActor = fn->params[0]->offset;
-                offTraceEnd = fn->params[1]->offset;
-                offTraceStart = fn->params[2]->offset;
-                offExtent = fn->params[3]->offset;
-                offIgnoreLevel = fn->params[4]->offset;
-                offReturn = fn->returnParm->offset;
+            if (__builtin_expect(!dxDecoClass, 0)) {
                 dxDecoClass = objects::findClass("DeusEx.DeusExDecoration");
                 dxMoverClass = objects::findClass("DeusEx.DeusExMover");
-                layoutInit = true;
             }
-
-            UObject*& hitActorOut = *reinterpret_cast<UObject**>(locals + offHitActor);
-            const Vector& traceEnd = *reinterpret_cast<const Vector*>(locals + offTraceEnd);
-            const Vector& traceStart = *reinterpret_cast<const Vector*>(locals + offTraceStart);
-            const Vector& extent = *reinterpret_cast<const Vector*>(locals + offExtent);
-            const bool bIgnoreLevel = *reinterpret_cast<const uint32_t*>(locals + offIgnoreLevel) != 0;
 
             bool bSafe = true;
             hitActorOut = nullptr;
@@ -1188,8 +1192,240 @@ namespace dx {
                     }
                 }
             }
+            return bSafe;
+        }
 
+        void aotScriptedPawnAISafeToShoot(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offHitActor = 0;
+            static size_t offTraceEnd = 0;
+            static size_t offTraceStart = 0;
+            static size_t offExtent = 0;
+            static size_t offIgnoreLevel = 0;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offHitActor = fn->params[0]->offset;
+                offTraceEnd = fn->params[1]->offset;
+                offTraceStart = fn->params[2]->offset;
+                offExtent = fn->params[3]->offset;
+                offIgnoreLevel = fn->params[4]->offset;
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+
+            UObject*& hitActorOut = *reinterpret_cast<UObject**>(locals + offHitActor);
+            const Vector& traceEnd = *reinterpret_cast<const Vector*>(locals + offTraceEnd);
+            const Vector& traceStart = *reinterpret_cast<const Vector*>(locals + offTraceStart);
+            const Vector& extent = *reinterpret_cast<const Vector*>(locals + offExtent);
+            const bool bIgnoreLevel = *reinterpret_cast<const uint32_t*>(locals + offIgnoreLevel) != 0;
+
+            bool bSafe = aiSafeToShootImpl(self, hitActorOut, traceEnd, traceStart, extent, bIgnoreLevel);
             *reinterpret_cast<uint32_t*>(locals + offReturn) = bSafe ? 1u : 0u;
+        }
+
+        // =========================================================================
+        // 16. DeusEx.ScriptedPawn.AICanShoot (script=1177, props=24)
+        // =========================================================================
+        void aotScriptedPawnAICanShoot(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offTarget = 0;
+            static size_t offLead = 0;
+            static size_t offCheckReady = 0;
+            static size_t offThrowAcc = 0;
+            static size_t offDiscountMin = 0;
+            static size_t offReturn = 0;
+            static UClass* dxWeaponClass = nullptr;
+            static size_t offFireElev = 0;
+            static size_t offReloadCount = 0;
+            static size_t offAmmoType = 0;
+            static size_t offAmmoAmount = 0;
+            static size_t offBReadyToFire = 0;
+            static size_t offBInstantHit = 0;
+            static size_t offProjSpeed = 0;
+            static size_t offProjClass = 0;
+            static size_t offBIgnore = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offTarget = fn->params[0]->offset;
+                offLead = fn->params[1]->offset;
+                offCheckReady = fn->params[2]->offset;
+                offThrowAcc = fn->params[3]->offset;
+                offDiscountMin = fn->params[4]->offset;
+                offReturn = fn->returnParm->offset;
+                dxWeaponClass = objects::findClass("DeusEx.DeusExWeapon");
+                offFireElev = propOffsetOrZero(self->cls, "FireElevation");
+                offBIgnore = propOffsetOrZero(objects::findClass("Engine.Actor"), "bIgnore");
+                if (dxWeaponClass) {
+                    offReloadCount = propOffsetOrZero(dxWeaponClass, "ReloadCount");
+                    offAmmoType = propOffsetOrZero(dxWeaponClass, "AmmoType");
+                    offBReadyToFire = propOffsetOrZero(dxWeaponClass, "bReadyToFire");
+                    offBInstantHit = propOffsetOrZero(dxWeaponClass, "bInstantHit");
+                    offProjSpeed = propOffsetOrZero(dxWeaponClass, "ProjectileSpeed");
+                    offProjClass = propOffsetOrZero(dxWeaponClass, "ProjectileClass");
+                }
+                if (UClass* ammoCls = objects::findClass("Engine.Ammo")) {
+                    offAmmoAmount = propOffsetOrZero(ammoCls, "AmmoAmount");
+                }
+                layoutInit = true;
+            }
+
+            auto retBool = [&](bool v) {
+                *reinterpret_cast<uint32_t*>(locals + offReturn) = v ? 1u : 0u;
+            };
+
+            UObject* target = *reinterpret_cast<UObject**>(locals + offTarget);
+            if (!target || target->destroyed || !target->data) {
+                retBool(false);
+                return;
+            }
+            if (offBIgnore && (*reinterpret_cast<const uint32_t*>(target->data + offBIgnore) != 0)) {
+                retBool(false);
+                return;
+            }
+            UObject* dxWeapon = dynCast(pawn::Weapon(self), dxWeaponClass);
+            if (!dxWeapon || !dxWeapon->data) {
+                retBool(false);
+                return;
+            }
+            const bool bCheckReadiness = *reinterpret_cast<const uint32_t*>(locals + offCheckReady) != 0;
+            if (bCheckReadiness && offBReadyToFire && (*reinterpret_cast<const uint32_t*>(dxWeapon->data + offBReadyToFire) == 0)) {
+                retBool(false);
+                return;
+            }
+            if (offReloadCount && dxWeapon->data[offReloadCount] > 0) {
+                UObject* ammo = offAmmoType ? *reinterpret_cast<UObject**>(dxWeapon->data + offAmmoType) : nullptr;
+                if (!ammo || ammo->destroyed || !ammo->data) {
+                    retBool(false);
+                    return;
+                }
+                if (offAmmoAmount && *reinterpret_cast<const int32_t*>(ammo->data + offAmmoAmount) <= 0) {
+                    retBool(false);
+                    return;
+                }
+            }
+            const float fireElev = offFireElev ? *reinterpret_cast<const float*>(self->data + offFireElev) : 0.0f;
+            if (fireElev > 0.0f) {
+                float elevation = fireElev + actor::CollisionHeight(self) + actor::CollisionHeight(target);
+                if (elevation < 10.0f) {
+                    elevation = 10.0f;
+                }
+                if (std::fabs(actor::Location(self).z - actor::Location(target).z) > elevation) {
+                    retBool(false);
+                    return;
+                }
+            }
+
+            static const Name nameIsThrown("IsThrownWeapon");
+            static const Name nameGetRanges("GetPawnWeaponRanges");
+            static const Name nameCompProjStart("ComputeProjectileStart");
+            static const Name nameCompLead("ComputeTargetLead");
+            static const Name nameAISafeThrow("AISafeToThrow");
+
+            const bool bIsThrown = callBoolObj(self, nameIsThrown, dxWeapon);
+            const float extraDist = actor::CollisionRadius(target);
+
+            float tempMinRange = 0.0f;
+            float tempMaxRange = 0.0f;
+            float tempVal = 0.0f;
+            {
+                vm::Call c(self, nameGetRanges);
+                c.obj(self).f(tempMinRange).f(tempMaxRange).f(tempVal).run();
+                if (uint8_t* p1 = c.parameter(1)) tempMinRange = *reinterpret_cast<const float*>(p1);
+                if (uint8_t* p2 = c.parameter(2)) tempMaxRange = *reinterpret_cast<const float*>(p2);
+            }
+            const bool bDiscountMinRange = *reinterpret_cast<const uint32_t*>(locals + offDiscountMin) != 0;
+            if (bDiscountMinRange) {
+                tempMinRange = 0.0f;
+            }
+            if (tempMinRange >= tempMaxRange) {
+                retBool(false);
+                return;
+            }
+
+            pawn::ViewRotation(self) = actor::Rotation(self);
+            Coords axes = rotationAxes(pawn::ViewRotation(self));
+            Vector projStart {};
+            {
+                vm::Call c(dxWeapon, nameCompProjStart);
+                c.v(axes.xAxis).v(axes.yAxis).v(axes.zAxis).run();
+                if (uint8_t* rv = c.returnValue()) {
+                    projStart = *reinterpret_cast<const Vector*>(rv);
+                }
+            }
+
+            const bool bLeadTarget = *reinterpret_cast<const uint32_t*>(locals + offLead) != 0;
+            const bool bInstantHit = offBInstantHit && (*reinterpret_cast<const uint32_t*>(dxWeapon->data + offBInstantHit) != 0);
+            const float projSpeed = offProjSpeed ? *reinterpret_cast<const float*>(dxWeapon->data + offProjSpeed) : 0.0f;
+            Vector projEnd = actor::Location(target);
+            if (bLeadTarget && !bInstantHit && projSpeed > 0.0f) {
+                if (bIsThrown) {
+                    projEnd = actor::Location(target) + actor::Velocity(target) * 1.5f;
+                } else {
+                    vm::Call c(self, nameCompLead);
+                    c.obj(target).v(projStart).f(projSpeed).f(5.0f).v(projEnd).run();
+                    uint8_t* rv = c.returnValue();
+                    if (!rv || *reinterpret_cast<const uint32_t*>(rv) == 0) {
+                        retBool(false);
+                        return;
+                    }
+                    if (uint8_t* p4 = c.parameter(4)) {
+                        projEnd = *reinterpret_cast<const Vector*>(p4);
+                    }
+                }
+            }
+            if (bIsThrown) {
+                projEnd.z -= (actor::CollisionHeight(target) - 5.0f);
+            }
+            float dist = (projEnd - actor::Location(self)).size();
+            if (dist < 0.0f) {
+                dist = 0.0f;
+            }
+            if (dist < tempMinRange || (dist - extraDist) > tempMaxRange) {
+                retBool(false);
+                return;
+            }
+
+            if (!bIsThrown && World::current) {
+                bool bSafe = world().fastLineCheck(actor::Location(target), projStart);
+                if (!bSafe && isPawn(target) && pawn::bIsPlayer(target)) {
+                    Vector eyePos = actor::Location(target) + Vector { 0.0f, 0.0f, pawn::BaseEyeHeight(target) };
+                    projEnd.z += pawn::BaseEyeHeight(target);
+                    bSafe = world().fastLineCheck(eyePos, projStart);
+                }
+                if (!bSafe) {
+                    retBool(false);
+                    return;
+                }
+            }
+
+            UObject* hitActor = nullptr;
+            if (bInstantHit) {
+                retBool(aiSafeToShootImpl(self, hitActor, projEnd, projStart, Vector {}, true));
+                return;
+            }
+
+            Vector extent {};
+            UClass* projCls = offProjClass ? cast<UClass>(*reinterpret_cast<UObject**>(dxWeapon->data + offProjClass)) : nullptr;
+            if (projCls) {
+                objects::ensureLoaded(projCls);
+                if (projCls->defaultObject && projCls->defaultObject->data) {
+                    float cr = actor::CollisionRadius(projCls->defaultObject);
+                    float ch = actor::CollisionHeight(projCls->defaultObject);
+                    extent = { cr, cr, ch };
+                }
+            }
+            const float throwAccuracy = *reinterpret_cast<const float*>(locals + offThrowAcc);
+            if (bIsThrown && throwAccuracy > 0.0f) {
+                vm::Call c(self, nameAISafeThrow);
+                c.v(projEnd).v(projStart).f(throwAccuracy).v(extent).run();
+                uint8_t* rv = c.returnValue();
+                retBool(rv && *reinterpret_cast<const uint32_t*>(rv) != 0);
+                return;
+            }
+            retBool(aiSafeToShootImpl(self, hitActor, projEnd, projStart, extent * 3.0f, false));
         }
 
         // =========================================================================
@@ -1753,6 +1989,8 @@ namespace dx {
             vm::registerAot("DeusEx.ScriptedPawn.SwitchToBestWeapon", 2343, 29, aotScriptedPawnSwitchToBestWeapon);
             vm::registerAot("DeusEx.LaserEmitter.Tick", 212, 2, aotLaserEmitterTick);
             vm::registerAot("DeusEx.LaserTrigger.Tick", 631, 4, aotLaserTriggerTick);
+            // Phase 3
+            vm::registerAot("DeusEx.ScriptedPawn.AICanShoot", 1177, 24, aotScriptedPawnAICanShoot);
         }
     }
 }

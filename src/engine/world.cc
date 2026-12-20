@@ -1058,6 +1058,7 @@ namespace dx {
             static const Name nameFr("Fragment");
             static const Name nameSt("SmokeTrail");
             static const Name nameTr("Tracer");
+            static const Name nameSp("Spark");
             static const Name nameDecal("Decal");
             static const Name nameShadow("Shadow");
             auto classIsOrChildOf = [](const UStruct* c, Name target) {
@@ -1072,11 +1073,12 @@ namespace dx {
             bool recycleOldest = false;
             if (cls->name == nameBd) { vitaVfxBucketIdx = 0; cap = 4; }
             else if (cls->name == nameBs) { vitaVfxBucketIdx = 1; cap = 3; }
-            else if (cls->name == nameSc) { vitaVfxBucketIdx = 2; cap = 8; }
-            else if (cls->name == nameFf) { vitaVfxBucketIdx = 3; cap = 6; }
-            else if (cls->name == nameSt) { vitaVfxBucketIdx = 4; cap = 6; }
-            else if (cls->name == nameTr) { vitaVfxBucketIdx = 5; cap = 8; }
-            else if (classIsOrChildOf(cls, nameFr)) { vitaVfxBucketIdx = 6; cap = 10; }
+            else if (cls->name == nameSc) { vitaVfxBucketIdx = 2; cap = 4; }
+            else if (cls->name == nameFf) { vitaVfxBucketIdx = 3; cap = 5; }
+            else if (cls->name == nameSt) { vitaVfxBucketIdx = 4; cap = 5; }
+            else if (cls->name == nameTr) { vitaVfxBucketIdx = 5; cap = 4; }
+            else if (cls->name == nameSp) { vitaVfxBucketIdx = 6; cap = 4; }
+            else if (classIsOrChildOf(cls, nameFr)) { vitaVfxBucketIdx = 6; cap = 6; }
             else if (classIsOrChildOf(cls, nameDecal) && !classIsOrChildOf(cls, nameShadow)) {
                 vitaVfxBucketIdx = 7;
                 cap = 24;
