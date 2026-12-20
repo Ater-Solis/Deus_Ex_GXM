@@ -1877,6 +1877,15 @@ namespace {
                 bool wantsMouse = dx::extension::wantsMouse();
                 bool buttonMenu = dx::extension::isButtonNavMenu() || (isMainMenuMap && wantsMouse);
                 bool blockScreens = isMainMenuMap || inCutscene;
+                bool inUiOrWheel = wantsMouse || vitaWheelMode != 0;
+                if (inUiOrWheel && !vitaWasInUi) {
+                    if (vitaFireHeld) {
+                        vitaFireHeld = false;
+                        handleKey(dx::IK_LeftMouse, false);
+                    }
+                    dx::console::resetInput(player);
+                }
+                vitaWasInUi = inUiOrWheel;
                 double nowSec = static_cast<double>(sceKernelGetProcessTimeWide()) * 1e-6;
                 auto mapBtn = [&](uint32_t mask, uint8_t key) {
                     bool nowDown = (pad.buttons & mask) != 0;
@@ -2020,7 +2029,12 @@ namespace {
                     // D-Pad Right = Tap Next belt item / Hold Belt Wheel (Right Stick picks, release chooses)
                     // D-Pad Left = Tap Next augmentation / Hold Augmentation Wheel (Right Stick picks, release chooses)
                     // Select = Inventory, Start = Pause menu
-                    mapBtn(SCE_CTRL_RTRIGGER, dx::IK_LeftMouse);
+                    // Always sync R-trigger directly to Fire so bFire can never get stuck across menus/wheels/switches
+                    bool rTriggerDown = (pad.buttons & SCE_CTRL_RTRIGGER) != 0;
+                    if (rTriggerDown != vitaFireHeld) {
+                        vitaFireHeld = rTriggerDown;
+                        handleKey(dx::IK_LeftMouse, rTriggerDown);
+                    }
                     {
                         static const dx::Name nameDeusExCarcass("DeusExCarcass");
                         dx::UObject* frobTarget = (player && !player->destroyed && player->data)
@@ -2961,6 +2975,8 @@ namespace {
         std::unordered_map<dx::UClass*, std::pair<float, float>> basePlayerSpeeds;
 #ifdef __vita__
         uint32_t vitaPrevButtons = 0;
+        bool vitaWasInUi = false;
+        bool vitaFireHeld = false;
         uint8_t vitaMoveMask = 0;
         bool vitaTouchDown = false;
         bool vitaLeanLeftDown = false;

@@ -1779,12 +1779,12 @@ namespace dx {
                                         }
                                         float falloff = lightDistanceFalloff(d2 / pl.radiusSquared);
                                         if (falloff > 0.0f) {
-                                            bounce += lightColor(light, 0.0f) * (falloff * 0.28f);
+                                            bounce += lightColor(light, 0.0f) * (falloff * 0.14f);
                                         }
                                     }
-                                    ambient.x = std::min(ambient.x + bounce.x, 0.45f);
-                                    ambient.y = std::min(ambient.y + bounce.y, 0.45f);
-                                    ambient.z = std::min(ambient.z + bounce.z, 0.45f);
+                                    ambient.x = std::min(ambient.x + bounce.x, 0.18f);
+                                    ambient.y = std::min(ambient.y + bounce.y, 0.18f);
+                                    ambient.z = std::min(ambient.z + bounce.z, 0.18f);
                                 }
                             }
                             vertex.r = std::min(ambient.x, 1.0f);
@@ -3236,6 +3236,10 @@ namespace dx {
         if (actorLeaf < 0) {
             actorLeaf = pointLeaf(actorLocation);
             if (actorLeaf < 0) {
+                Vector fwd = rotationAxes(actor::Rotation(actor)).xAxis;
+                actorLeaf = pointLeaf(actorLocation + fwd * 16.0f);
+            }
+            if (actorLeaf < 0) {
                 actorLeaf = pointLeaf(actorLocation + Vector { 0, 0, 16.0f });
             }
             if (actorLeaf < 0) {
@@ -3415,16 +3419,18 @@ namespace dx {
         // and offset->light must be BSP-clear so light NEVER leaks through solid walls into dark corners.
         if (actorLights.empty() && world && !lightConsider.empty()) {
             float probeOff = std::clamp(actor::CollisionRadius(actor) + 24.0f, 36.0f, 64.0f);
-            const Vector offsets[4] = {
+            Vector fwd = rotationAxes(actor::Rotation(actor)).xAxis;
+            const Vector offsets[5] = {
+                fwd * 18.0f,
                 { probeOff, 0.0f, 0.0f },
                 { -probeOff, 0.0f, 0.0f },
                 { 0.0f, probeOff, 0.0f },
                 { 0.0f, -probeOff, 0.0f },
             };
-            Vector validCorners[4];
+            Vector validCorners[5];
             int cornerCount = 0;
             CheckResult hit;
-            for (int d = 0; d < 4; d++) {
+            for (int d = 0; d < 5; d++) {
                 Vector c = actorLocation + offsets[d];
                 if (!world->bspLineCheck(hit, actorLocation, c, {})) {
                     validCorners[cornerCount++] = c;

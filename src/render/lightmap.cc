@@ -771,11 +771,13 @@ namespace dx {
                                                 if (falloff <= 0.0f) {
                                                     continue;
                                                 }
-                                                int32_t intensity = static_cast<int32_t>(falloff * 140.0f);
+                                                float invDist = d2 > 1e-4f ? (1.0f / sqrtApprox(d2)) : 0.0f;
+                                                float facing = 0.35f + 0.65f * std::max(0.0f, normal.dot(delta) * invDist);
+                                                int32_t intensity = static_cast<int32_t>(falloff * facing * 42.0f);
                                                 if (intensity > 0) {
                                                     for (size_t c = 0; c < 3; c++) {
-                                                        int64_t add = std::min((intensity * pl.palette[c]) >> 16, int64_t { 48 });
-                                                        base[idx * 3 + c] = static_cast<uint8_t>(std::min<int64_t>(base[idx * 3 + c] + add, 52));
+                                                        int64_t add = std::min((intensity * pl.palette[c]) >> 16, int64_t { 14 });
+                                                        base[idx * 3 + c] = static_cast<uint8_t>(std::min<int64_t>(base[idx * 3 + c] + add, 16));
                                                     }
                                                 }
                                             }
