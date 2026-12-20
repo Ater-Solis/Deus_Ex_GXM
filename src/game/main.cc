@@ -2834,8 +2834,8 @@ namespace {
 #else
                 unsigned err = static_cast<unsigned>(glGetError());
 #endif
-                vitaLog("[PERF] frame=%d fps=%.1f clk=333 tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
-                    frame, fps, tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
+                vitaLog("[PERF] frame=%d fps=%.1f clk=%d/%d tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
+                    frame, fps, scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(), tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
                 if (vitaFrameCount >= 30) {
                     vitaWorkMsSum = 0.0;
                     vitaWorkMsMax = 0.0;
@@ -3039,11 +3039,11 @@ int main(int argc, char** argv)
 {
 #ifdef __vita__
     scePowerSetArmClockFrequency(444);
-    scePowerSetBusClockFrequency(166);
-    scePowerSetGpuClockFrequency(166);
-    scePowerSetGpuXbarClockFrequency(111);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
     vitaLogReset();
-    vitaLog("OpenDE PS Vita starting (444MHz CPU, 166MHz GPU, 960x544 native 3D, 30fps cap)...\n");
+    vitaLog("OpenDE PS Vita starting (444MHz CPU, 222MHz GPU/Bus, 166MHz Xbar, 960x544 native 3D, 30fps cap)...\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);

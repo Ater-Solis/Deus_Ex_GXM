@@ -640,8 +640,8 @@ namespace dx::gxm {
             return false;
         }
 
-        // Ring buffers
-        if (!vdmRingMem.alloc("gxm_vdm", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 256 * 1024, 4096, 1) ||
+        // Ring buffers (512KB VDM ring for native 960x544 510-tile scenes like Liberty Island)
+        if (!vdmRingMem.alloc("gxm_vdm", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 512 * 1024, 4096, 1) ||
             !vertexRingMem.alloc("gxm_vtx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4 * 1024 * 1024, 4096, 1) ||
             !fragmentRingMem.alloc("gxm_frg", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 2 * 1024 * 1024, 4096, 1) ||
             !fragmentUsseRingMem.alloc("gxm_fusse", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 2 * 1024 * 1024, 4096, 3)) {
