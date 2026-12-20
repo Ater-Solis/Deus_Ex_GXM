@@ -33,6 +33,18 @@ Native PlayStation Vita port of **OpenDE** (an open-source Unreal Engine 1 reimp
 | **Select** | Inventory / Persona Screen |
 | **Start** | Pause Menu |
 
+### Menu & Inventory Controls
+
+| Input | Action |
+|---|---|
+| **Left Stick / Touchscreen** | Move Cursor |
+| **Right Stick Up / Down** | Scroll Texts, Notes, Logs & Weapon/Ammo Descriptions |
+| **Cross (×)** | Click / Select |
+| **Triangle (△)** | Inventory: Use / Equip Selected Item |
+| **Square (□)** | Inventory: Drop Selected Item · Other Menus: Right-Click |
+| **Circle (○) / Start** | Back / Close Menu |
+| **L / R** | Previous / Next Focusable Control |
+
 ## Building from Source (VitaSDK)
 
 Requires [VitaSDK](https://vitasdk.org/) (`VITASDK` environment variable set), CMake 3.25+, and Ninja.

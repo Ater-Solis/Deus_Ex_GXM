@@ -60,6 +60,7 @@ namespace dx {
         bool menuDpad(int dir);
         bool focusedWidgetCenter(float& x, float& y);
         int hitTestObjectBelt(float screenX, float screenY);
+        bool triggerInventoryAction(bool isDrop);
         bool isEditFocused();
         std::string focusedEditText();
         void setFocusedEditText(const std::string& text);

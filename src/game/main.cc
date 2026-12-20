@@ -1946,7 +1946,16 @@ namespace {
                             handleKey(dx::IK_LeftMouse, false);
                         }
                     }
-                    mapBtn(SCE_CTRL_SQUARE, dx::IK_RightMouse);
+                    if (justPressed(SCE_CTRL_TRIANGLE)) {
+                        dx::extension::triggerInventoryAction(false);
+                    }
+                    if (justPressed(SCE_CTRL_SQUARE)) {
+                        if (!dx::extension::triggerInventoryAction(true)) {
+                            handleKey(dx::IK_RightMouse, true);
+                        }
+                    } else if (justReleased(SCE_CTRL_SQUARE)) {
+                        handleKey(dx::IK_RightMouse, false);
+                    }
                     mapBtn(SCE_CTRL_CIRCLE, dx::IK_Escape);
                     mapBtn(SCE_CTRL_START, dx::IK_Escape);
                     if (!blockScreens) {
@@ -2197,13 +2206,26 @@ namespace {
 
                 if (wantsMouse) {
                     if (!buttonMenu) {
-                        float moveX = (std::abs(lx) > std::abs(rx) ? lx : rx) * 10.0f;
-                        float moveY = (std::abs(ly) > std::abs(ry) ? ly : ry) * 10.0f;
+                        float moveX = lx * 10.0f;
+                        float moveY = ly * 10.0f;
                         if (moveX != 0.0f || moveY != 0.0f) {
                             vitaCursorX = std::clamp(vitaCursorX + moveX, 0.0f, static_cast<float>(VitaScreenWidth - 1));
                             vitaCursorY = std::clamp(vitaCursorY + moveY, 0.0f, static_cast<float>(VitaScreenHeight - 1));
                             dx::extension::mouseMove(vitaCursorX, vitaCursorY);
                         }
+                    }
+                    // Right stick Y scrolls texts, notes, and weapon/ammo descriptions in menus
+                    static double vitaLastScrollTime = 0.0;
+                    if (std::abs(ry) > 0.15f) {
+                        double interval = std::clamp(0.14 / static_cast<double>(std::abs(ry)), 0.045, 0.22);
+                        if ((nowSec - vitaLastScrollTime) >= interval) {
+                            uint8_t wheelKey = ry < 0.0f ? dx::IK_MouseWheelUp : dx::IK_MouseWheelDown;
+                            dx::extension::mouseButton(wheelKey, true);
+                            dx::extension::mouseButton(wheelKey, false);
+                            vitaLastScrollTime = nowSec;
+                        }
+                    } else {
+                        vitaLastScrollTime = 0.0;
                     }
                     // Release any held movement keys when entering GUI
                     const uint8_t moveKeys[4] = { keyW, keyS, keyA, keyD };

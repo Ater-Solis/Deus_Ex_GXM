@@ -3862,6 +3862,29 @@ namespace dx::extension {
             }
             bool handled = s.root->onMouseButton(key, true);
             s.root->onMouseButton(key, false);
+            if (!handled) {
+                // Fallback for gamepad/right-stick scrolling when cursor is not hovering over the text box:
+                // find the topmost visible UScrollAreaWindow with a visible vertical scrollbar.
+                auto scrollTopmost = [&](auto&& self, UWindow* win) -> bool {
+                    if (!win || win->destroyed || !win->visible()) {
+                        return false;
+                    }
+                    if (UScrollAreaWindow* sa = cast<UScrollAreaWindow>(win)) {
+                        UScaleWindow* vScale = cast<UScaleWindow>(scrollareawindow::vScale(sa));
+                        if (vScale && !vScale->destroyed && vScale->visible()) {
+                            vScale->moveThumb(key == IK_MouseWheelUp ? 4 : 5);
+                            return true;
+                        }
+                    }
+                    for (UWindow* child = win->lastChild(); child; child = child->prevSibling()) {
+                        if (self(self, child)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                handled = scrollTopmost(scrollTopmost, s.root);
+            }
             return handled;
         }
         return s.root->onMouseButton(key, pressed);
@@ -3880,6 +3903,58 @@ namespace dx::extension {
     {
         State& s = state();
         return s.root && !s.root->destroyed && s.root->isCursorVisible();
+    }
+
+    bool triggerInventoryAction(bool isDrop)
+    {
+        State& s = state();
+        if (!s.root || s.root->destroyed || !s.root->isCursorVisible()) {
+            return false;
+        }
+        static const Name nameInvScreen("PersonaScreenInventory");
+        auto findInv = [&](auto&& self, UWindow* win) -> UWindow* {
+            if (!win || win->destroyed || !win->visible()) {
+                return nullptr;
+            }
+            if (win->isA(nameInvScreen)) {
+                return win;
+            }
+            for (UWindow* child = win->lastChild(); child; child = child->prevSibling()) {
+                if (UWindow* found = self(self, child)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        UWindow* invWin = findInv(findInv, s.root);
+        if (!invWin || !invWin->data) {
+            return false;
+        }
+        auto getBtn = [&](const char* propName) -> UWindow* {
+            if (UProperty* p = invWin->cls ? invWin->cls->findProperty(Name(propName)) : nullptr) {
+                UObject* obj = *reinterpret_cast<UObject**>(invWin->data + p->offset);
+                return cast<UWindow>(obj);
+            }
+            return nullptr;
+        };
+        if (isDrop) {
+            UWindow* btnDrop = getBtn("btnDrop");
+            if (btnDrop && !btnDrop->destroyed && btnDrop->visible() && btnDrop->sensitive()) {
+                vm::Call(invWin, Name("DropSelectedItem")).run();
+            }
+            return true;
+        }
+        UWindow* btnUse = getBtn("btnUse");
+        if (btnUse && !btnUse->destroyed && btnUse->visible() && btnUse->sensitive()) {
+            vm::Call(invWin, Name("UseSelectedItem")).run();
+            return true;
+        }
+        UWindow* btnEquip = getBtn("btnEquip");
+        if (btnEquip && !btnEquip->destroyed && btnEquip->visible() && btnEquip->sensitive()) {
+            vm::Call(invWin, Name("EquipSelectedItem")).run();
+            return true;
+        }
+        return true;
     }
 
     bool isButtonNavMenu()
