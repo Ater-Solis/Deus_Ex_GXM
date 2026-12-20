@@ -856,9 +856,24 @@ namespace dx {
                 }
             }
         }
-        std::stable_sort(hits.begin(), hits.end(), [](const CheckResult& a, const CheckResult& b) {
-            return a.time < b.time;
-        });
+        if (hits.size() > 1) {
+            if (hits.size() <= 16) {
+                // Stable insertion sort avoids std::stable_sort heap buffer allocation on every trace
+                for (size_t i = 1; i < hits.size(); i++) {
+                    CheckResult key = hits[i];
+                    size_t j = i;
+                    while (j > 0 && key.time < hits[j - 1].time) {
+                        hits[j] = hits[j - 1];
+                        j--;
+                    }
+                    hits[j] = key;
+                }
+            } else {
+                std::stable_sort(hits.begin(), hits.end(), [](const CheckResult& a, const CheckResult& b) {
+                    return a.time < b.time;
+                });
+            }
+        }
         return hits;
     }
 

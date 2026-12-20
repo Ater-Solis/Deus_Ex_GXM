@@ -2255,24 +2255,30 @@ namespace dx {
             static size_t offStandingTimer = 0;
             static size_t offMinWeaponAcc = 0;
             static size_t offSpBaseAcc = 0;
-            static size_t offHealthArmRight = 0;
-            static size_t offHealthArmLeft = 0;
-            static size_t offHealthHead = 0;
+            static size_t offPlHealthArmRight = 0;
+            static size_t offPlHealthArmLeft = 0;
+            static size_t offPlHealthHead = 0;
+            static size_t offSpHealthArmRight = 0;
+            static size_t offSpHealthArmLeft = 0;
+            static size_t offSpHealthHead = 0;
             static size_t offNetMode = 0;
             if (__builtin_expect(!layoutInit, 0)) {
                 UFunction* fn = static_cast<UFunction*>(frame.node);
                 offReturn = fn->returnParm->offset;
                 UClass* wepCls = objects::findClass("DeusEx.DeusExWeapon");
+                UClass* plCls = engineClasses().deusExPlayer;
                 UClass* spCls = engineClasses().scriptedPawn;
-                UClass* dxPawnCls = objects::findClass("DeusEx.DeusExPawn");
                 UClass* liCls = engineClasses().levelInfo;
                 offWepBaseAcc = propOffsetOrZero(wepCls ? wepCls : self->cls, "BaseAccuracy");
                 offStandingTimer = propOffsetOrZero(wepCls ? wepCls : self->cls, "standingTimer");
                 offMinWeaponAcc = propOffsetOrZero(wepCls ? wepCls : self->cls, "MinWeaponAcc");
                 offSpBaseAcc = propOffsetOrZero(spCls, "BaseAccuracy");
-                offHealthArmRight = propOffsetOrZero(dxPawnCls, "HealthArmRight");
-                offHealthArmLeft = propOffsetOrZero(dxPawnCls, "HealthArmLeft");
-                offHealthHead = propOffsetOrZero(dxPawnCls, "HealthHead");
+                offPlHealthArmRight = propOffsetOrZero(plCls, "HealthArmRight");
+                offPlHealthArmLeft = propOffsetOrZero(plCls, "HealthArmLeft");
+                offPlHealthHead = propOffsetOrZero(plCls, "HealthHead");
+                offSpHealthArmRight = propOffsetOrZero(spCls, "HealthArmRight");
+                offSpHealthArmLeft = propOffsetOrZero(spCls, "HealthArmLeft");
+                offSpHealthHead = propOffsetOrZero(spCls, "HealthHead");
                 offNetMode = propOffsetOrZero(liCls, "NetMode");
                 layoutInit = true;
             }
@@ -2283,48 +2289,48 @@ namespace dx {
             UObject* player = dynCast(owner, engineClasses().deusExPlayer);
             UObject* spOwner = player ? nullptr : dynCast(owner, engineClasses().scriptedPawn);
 
-            int32_t healthArmRight = 0, healthArmLeft = 0, healthHead = 0;
-            int32_t bestArmRight = 0, bestArmLeft = 0, bestHead = 0;
+            int32_t healthArmRight = 100, healthArmLeft = 100, healthHead = 100;
+            int32_t bestArmRight = 100, bestArmLeft = 100, bestHead = 100;
             bool checkit = false;
 
             if (player && player->data) {
                 static const Name nameGetWeaponSkill("GetWeaponSkill");
                 weapSkill = callFloat0(self, nameGetWeaponSkill);
                 accuracy += weapSkill;
-                if (offHealthArmRight) {
-                    healthArmRight = *reinterpret_cast<const int32_t*>(player->data + offHealthArmRight);
+                if (offPlHealthArmRight) {
+                    healthArmRight = *reinterpret_cast<const int32_t*>(player->data + offPlHealthArmRight);
                     bestArmRight = (player->cls && player->cls->defaultObject && player->cls->defaultObject->data)
-                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offHealthArmRight) : 100;
+                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offPlHealthArmRight) : 100;
                 }
-                if (offHealthArmLeft) {
-                    healthArmLeft = *reinterpret_cast<const int32_t*>(player->data + offHealthArmLeft);
+                if (offPlHealthArmLeft) {
+                    healthArmLeft = *reinterpret_cast<const int32_t*>(player->data + offPlHealthArmLeft);
                     bestArmLeft = (player->cls && player->cls->defaultObject && player->cls->defaultObject->data)
-                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offHealthArmLeft) : 100;
+                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offPlHealthArmLeft) : 100;
                 }
-                if (offHealthHead) {
-                    healthHead = *reinterpret_cast<const int32_t*>(player->data + offHealthHead);
+                if (offPlHealthHead) {
+                    healthHead = *reinterpret_cast<const int32_t*>(player->data + offPlHealthHead);
                     bestHead = (player->cls && player->cls->defaultObject && player->cls->defaultObject->data)
-                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offHealthHead) : 100;
+                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offPlHealthHead) : 100;
                 }
                 checkit = true;
             } else if (spOwner && spOwner->data) {
                 if (offSpBaseAcc) {
                     accuracy += *reinterpret_cast<const float*>(spOwner->data + offSpBaseAcc);
                 }
-                if (offHealthArmRight) {
-                    healthArmRight = *reinterpret_cast<const int32_t*>(spOwner->data + offHealthArmRight);
+                if (offSpHealthArmRight) {
+                    healthArmRight = *reinterpret_cast<const int32_t*>(spOwner->data + offSpHealthArmRight);
                     bestArmRight = (spOwner->cls && spOwner->cls->defaultObject && spOwner->cls->defaultObject->data)
-                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offHealthArmRight) : 100;
+                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offSpHealthArmRight) : 100;
                 }
-                if (offHealthArmLeft) {
-                    healthArmLeft = *reinterpret_cast<const int32_t*>(spOwner->data + offHealthArmLeft);
+                if (offSpHealthArmLeft) {
+                    healthArmLeft = *reinterpret_cast<const int32_t*>(spOwner->data + offSpHealthArmLeft);
                     bestArmLeft = (spOwner->cls && spOwner->cls->defaultObject && spOwner->cls->defaultObject->data)
-                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offHealthArmLeft) : 100;
+                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offSpHealthArmLeft) : 100;
                 }
-                if (offHealthHead) {
-                    healthHead = *reinterpret_cast<const int32_t*>(spOwner->data + offHealthHead);
+                if (offSpHealthHead) {
+                    healthHead = *reinterpret_cast<const int32_t*>(spOwner->data + offSpHealthHead);
                     bestHead = (spOwner->cls && spOwner->cls->defaultObject && spOwner->cls->defaultObject->data)
-                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offHealthHead) : 100;
+                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offSpHealthHead) : 100;
                 }
                 checkit = true;
             }
@@ -2363,9 +2369,8 @@ namespace dx {
                 if (standingTimer > 0.0f) {
                     const int32_t divInt = std::max(static_cast<int32_t>(15.0f + 29.0f * weapSkill), 0);
                     const float div = static_cast<float>(divInt);
-                    if (div > 0.0f) {
-                        accuracy -= std::clamp(standingTimer / div, 0.0f, 0.6f);
-                    }
+                    const float bonus = (div > 0.0f) ? std::clamp(standingTimer / div, 0.0f, 0.6f) : 0.6f;
+                    accuracy -= bonus;
                     if (accuracy < 0.1f && tempacc > 0.1f) {
                         accuracy = 0.1f;
                     }
@@ -2458,11 +2463,18 @@ namespace dx {
             if (!root) {
                 return false;
             }
-            static const Name nameCanStartConv("CanStartConversation");
-            if (!callBool0(root, nameCanStartConv)) {
-                return false;
+            static UObject* cachedRoot = nullptr;
+            static uint64_t cachedFrame = ~0ull;
+            static bool cachedRootCanStart = false;
+            const uint64_t curFrame = World::current ? world().frame : 0;
+            if (cachedRoot == root && cachedFrame == curFrame) {
+                return cachedRootCanStart;
             }
-            return true;
+            static const Name nameCanStartConv("CanStartConversation");
+            cachedRoot = root;
+            cachedFrame = curFrame;
+            cachedRootCanStart = callBool0(root, nameCanStartConv);
+            return cachedRootCanStart;
         }
 
         void aotDeusExPlayerCanStartConversation(UObject* self, uint8_t* locals, Frame& frame)
@@ -2752,13 +2764,33 @@ namespace dx {
             }
 
             const float rnd = fastRand01();
-            static const Name nameGetFloorMat("GetFloorMaterial");
             Name mat;
             {
-                vm::Call c(self, nameGetFloorMat);
-                c.run();
-                if (uint8_t* rv = c.returnValue()) {
-                    mat = *reinterpret_cast<Name*>(rv);
+                struct FloorMatCacheEntry {
+                    UObject* pawn = nullptr;
+                    Vector loc {};
+                    float timeStamp = -100.0f;
+                    Name mat;
+                };
+                static FloorMatCacheEntry floorCache[128];
+                const Vector selfLoc = actor::Location(self);
+                const float now = World::current ? world().timeSeconds : 0.0f;
+                const uintptr_t h = (reinterpret_cast<uintptr_t>(self) >> 4) * 2654435761u;
+                FloorMatCacheEntry& fe = floorCache[h & 127u];
+                if (fe.pawn == self && now >= fe.timeStamp && (now - fe.timeStamp) < 1.5f
+                    && (selfLoc - fe.loc).sizeSquared() < 48.0f * 48.0f) {
+                    mat = fe.mat;
+                } else {
+                    static const Name nameGetFloorMat("GetFloorMaterial");
+                    vm::Call c(self, nameGetFloorMat);
+                    c.run();
+                    if (uint8_t* rv = c.returnValue()) {
+                        mat = *reinterpret_cast<Name*>(rv);
+                    }
+                    fe.pawn = self;
+                    fe.loc = selfLoc;
+                    fe.timeStamp = now;
+                    fe.mat = mat;
                 }
             }
             float volumeMultiplier = 1.0f;
@@ -2835,6 +2867,196 @@ namespace dx {
                 }
             }
         }
+
+        // =========================================================================
+        // 25. DeusEx.DeusExPlayer.RepairInventory (script=495, props=5)
+        // =========================================================================
+        void aotDeusExPlayerRepairInventory(UObject* self, uint8_t* /*locals*/, Frame& /*frame*/)
+        {
+            static bool offInit = false;
+            static size_t offNetMode = 0;
+            static size_t offBeltIsMP = 0;
+            static size_t offMaxInvCols = 0;
+            static size_t offInvSlots = 0;
+            static size_t offInvPosX = 0;
+            static size_t offInvPosY = 0;
+            static size_t offInvSlotsX = 0;
+            static size_t offInvSlotsY = 0;
+            if (__builtin_expect(!offInit, 0)) {
+                UClass* plCls = engineClasses().deusExPlayer ? engineClasses().deusExPlayer : self->cls;
+                UClass* invCls = objects::findClass("Engine.Inventory");
+                offNetMode = propOffsetOrZero(engineClasses().levelInfo, "NetMode");
+                offBeltIsMP = propOffsetOrZero(plCls, "bBeltIsMPInventory");
+                offMaxInvCols = propOffsetOrZero(plCls, "maxInvCols");
+                offInvSlots = propOffsetOrZero(plCls, "invSlots");
+                offInvPosX = propOffsetOrZero(invCls, "invPosX");
+                offInvPosY = propOffsetOrZero(invCls, "invPosY");
+                offInvSlotsX = propOffsetOrZero(invCls, "invSlotsX");
+                offInvSlotsY = propOffsetOrZero(invCls, "invSlotsY");
+                offInit = true;
+            }
+            if (!offInvSlots || !offMaxInvCols) {
+                return;
+            }
+            UObject* level = actor::Level(self);
+            const uint8_t netMode = (level && level->data && offNetMode) ? level->data[offNetMode] : 0;
+            const bool bBeltIsMP = offBeltIsMP && (*reinterpret_cast<const uint32_t*>(self->data + offBeltIsMP) != 0);
+            if (netMode != 0 && bBeltIsMP) {
+                return;
+            }
+
+            uint8_t localSlots[30] = {};
+            const int32_t maxCols = *reinterpret_cast<const int32_t*>(self->data + offMaxInvCols);
+            UObject* curInv = actor::Inventory(self);
+            int32_t guard = 0;
+            while (curInv && curInv->data && guard++ < 512) {
+                const int32_t posX = offInvPosX ? *reinterpret_cast<const int32_t*>(curInv->data + offInvPosX) : -1;
+                const int32_t posY = offInvPosY ? *reinterpret_cast<const int32_t*>(curInv->data + offInvPosY) : -1;
+                if (posX != -1 && posY != -1) {
+                    const int32_t slotsX = offInvSlotsX ? *reinterpret_cast<const int32_t*>(curInv->data + offInvSlotsX) : 0;
+                    const int32_t slotsY = offInvSlotsY ? *reinterpret_cast<const int32_t*>(curInv->data + offInvSlotsY) : 0;
+                    for (int32_t r = 0; r < slotsY; r++) {
+                        for (int32_t c = 0; c < slotsX; c++) {
+                            const int32_t idx = (r + posY) * maxCols + (c + posX);
+                            if (idx >= 0 && idx < 30) {
+                                localSlots[idx] = 1;
+                            }
+                        }
+                    }
+                }
+                curInv = actor::Inventory(curInv);
+            }
+
+            uint8_t* invSlots = self->data + offInvSlots;
+            for (int32_t i = 0; i < 30; i++) {
+                if (localSlots[i] < invSlots[i]) {
+                    invSlots[i] = localSlots[i];
+                }
+            }
+        }
+
+        // =========================================================================
+        // 26. DeusEx.ScriptedPawn.GetCarcassData (script=440, props=11)
+        // =========================================================================
+        bool getCarcassDataNative(UObject* self, UObject* sender, Name& killer, Name& alliance, Name& carcassName, bool bCheckName)
+        {
+            static bool offInit = false;
+            static UClass* clsCarcass = nullptr;
+            static UClass* clsPovCorpse = nullptr;
+            static size_t offInHand = 0;
+            static size_t offPovEmit = 0, offPovAlliance = 0, offPovKiller = 0, offPovName = 0;
+            static size_t offCarcEmit = 0, offCarcAlliance = 0, offCarcKiller = 0, offCarcName = 0;
+            static size_t offBFearCarcass = 0, offBHateCarcass = 0, offBReactCarcass = 0;
+            if (__builtin_expect(!offInit, 0)) {
+                clsCarcass = objects::findClass("DeusEx.DeusExCarcass");
+                clsPovCorpse = objects::findClass("DeusEx.POVCorpse");
+                UClass* plCls = engineClasses().deusExPlayer;
+                UClass* spCls = engineClasses().scriptedPawn ? engineClasses().scriptedPawn : self->cls;
+                offInHand = propOffsetOrZero(plCls, "inHand");
+                offPovEmit = propOffsetOrZero(clsPovCorpse, "bEmitCarcass");
+                offPovAlliance = propOffsetOrZero(clsPovCorpse, "Alliance");
+                offPovKiller = propOffsetOrZero(clsPovCorpse, "KillerAlliance");
+                offPovName = propOffsetOrZero(clsPovCorpse, "CarcassName");
+                offCarcEmit = propOffsetOrZero(clsCarcass, "bEmitCarcass");
+                offCarcAlliance = propOffsetOrZero(clsCarcass, "Alliance");
+                offCarcKiller = propOffsetOrZero(clsCarcass, "KillerAlliance");
+                offCarcName = propOffsetOrZero(clsCarcass, "CarcassName");
+                offBFearCarcass = propOffsetOrZero(spCls, "bFearCarcass");
+                offBHateCarcass = propOffsetOrZero(spCls, "bHateCarcass");
+                offBReactCarcass = propOffsetOrZero(spCls, "bReactCarcass");
+                offInit = true;
+            }
+
+            alliance = Name();
+            killer = Name();
+            bool bValid = false;
+
+            if (UObject* dxPlayer = dynCast(sender, engineClasses().deusExPlayer)) {
+                UObject* inHand = (dxPlayer->data && offInHand) ? *reinterpret_cast<UObject**>(dxPlayer->data + offInHand) : nullptr;
+                if (UObject* corpseItem = dynCast(inHand, clsPovCorpse)) {
+                    if (corpseItem->data && offPovEmit && (*reinterpret_cast<const uint32_t*>(corpseItem->data + offPovEmit) != 0)) {
+                        if (offPovAlliance) alliance = *reinterpret_cast<const Name*>(corpseItem->data + offPovAlliance);
+                        if (offPovKiller) killer = *reinterpret_cast<const Name*>(corpseItem->data + offPovKiller);
+                        if (offPovName) carcassName = *reinterpret_cast<const Name*>(corpseItem->data + offPovName);
+                        bValid = true;
+                    }
+                }
+            } else if (UObject* carcass = dynCast(sender, clsCarcass)) {
+                if (carcass->data && offCarcEmit && (*reinterpret_cast<const uint32_t*>(carcass->data + offCarcEmit) != 0)) {
+                    if (offCarcAlliance) alliance = *reinterpret_cast<const Name*>(carcass->data + offCarcAlliance);
+                    if (offCarcKiller) killer = *reinterpret_cast<const Name*>(carcass->data + offCarcKiller);
+                    if (offCarcName) carcassName = *reinterpret_cast<const Name*>(carcass->data + offCarcName);
+                    bValid = true;
+                }
+            }
+
+            bool bCares = false;
+            if (bValid) {
+                bool unseen = true;
+                if (bCheckName) {
+                    static const Name nameHaveSeenCarcass("HaveSeenCarcass");
+                    vm::Call c(self, nameHaveSeenCarcass);
+                    c.n(carcassName).run();
+                    if (uint8_t* rv = c.returnValue()) {
+                        unseen = (*reinterpret_cast<const uint32_t*>(rv) == 0);
+                    }
+                }
+                if (unseen) {
+                    if (offBFearCarcass && (*reinterpret_cast<const uint32_t*>(self->data + offBFearCarcass) != 0)) {
+                        bCares = true;
+                    } else {
+                        static const Name nameGetAllianceType("GetAllianceType");
+                        uint8_t allType = 1;
+                        {
+                            vm::Call c(self, nameGetAllianceType);
+                            c.n(alliance).run();
+                            if (uint8_t* rv = c.returnValue()) {
+                                allType = *rv;
+                            }
+                        }
+                        if (allType == 0) {
+                            if (offBHateCarcass && (*reinterpret_cast<const uint32_t*>(self->data + offBHateCarcass) != 0)) {
+                                bCares = true;
+                            } else if (offBReactCarcass && (*reinterpret_cast<const uint32_t*>(self->data + offBReactCarcass) != 0)) {
+                                uint8_t killerType = 1;
+                                vm::Call c(self, nameGetAllianceType);
+                                c.n(killer).run();
+                                if (uint8_t* rv = c.returnValue()) {
+                                    killerType = *rv;
+                                }
+                                if (killerType == 2) {
+                                    bCares = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return bCares;
+        }
+
+        void aotScriptedPawnGetCarcassData(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offSender = 0, offKiller = 0, offAlliance = 0, offCarcName = 0, offBCheckName = 0, offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offSender = fn->params[0]->offset;
+                offKiller = fn->params[1]->offset;
+                offAlliance = fn->params[2]->offset;
+                offCarcName = fn->params[3]->offset;
+                offBCheckName = fn->params[4]->offset;
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+            UObject* sender = *reinterpret_cast<UObject**>(locals + offSender);
+            Name& killer = *reinterpret_cast<Name*>(locals + offKiller);
+            Name& alliance = *reinterpret_cast<Name*>(locals + offAlliance);
+            Name& carcassName = *reinterpret_cast<Name*>(locals + offCarcName);
+            const bool bCheckName = *reinterpret_cast<const uint32_t*>(locals + offBCheckName) != 0;
+            const bool res = getCarcassDataNative(self, sender, killer, alliance, carcassName, bCheckName);
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = res ? 1u : 0u;
+        }
     }
 
     namespace deusex {
@@ -2867,6 +3089,8 @@ namespace dx {
             vm::registerAot("DeusEx.DeusExPlayer.StartConversation", 1205, 7, aotDeusExPlayerStartConversation);
             vm::registerAot("DeusEx.LaserEmitter.CalcTrace", 756, 11, aotLaserEmitterCalcTrace);
             vm::registerAot("DeusEx.ScriptedPawn.PlayFootStep", 1398, 15, aotScriptedPawnPlayFootStep);
+            vm::registerAot("DeusEx.DeusExPlayer.RepairInventory", 495, 5, aotDeusExPlayerRepairInventory);
+            vm::registerAot("DeusEx.ScriptedPawn.GetCarcassData", 440, 11, aotScriptedPawnGetCarcassData);
         }
     }
 }

@@ -2257,7 +2257,7 @@ namespace dx {
             if (mirrorsActive && (batch.polyFlags & PF_Mirrored)) {
                 continue;
             }
-            bool canMerge = !(batch.polyFlags & (PF_Mirrored | PF_FakeBackdrop));
+            bool canMerge = (view.recursion == 0) && !(batch.polyFlags & (PF_Mirrored | PF_FakeBackdrop));
             collectRanges(index, canMerge);
             drawBatch(batch, view, scratchFirsts.data(), scratchCounts.data(), static_cast<int32_t>(scratchFirsts.size()), -1, uploadedLights);
         }
@@ -2590,22 +2590,41 @@ namespace dx {
 #endif
 #ifdef __vita__
         int mirrorsDrawn = 0;
-#endif
-        for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
-#ifdef __vita__
+        // Sort candidate mirrors back-to-front so a distant mirror behind a wall
+        // can never overwrite a closer mirror's reflection.
+        std::vector<std::pair<float, size_t>> sortedMirrors;
+        const size_t totalMirrors = levelData.mirrors.size() + moverMirrors.size();
+        sortedMirrors.reserve(totalMirrors);
+        for (size_t mi = 0; mi < totalMirrors; mi++) {
+            bool moving = mi >= levelData.mirrors.size();
+            const MirrorSurface& m = moving ? moverMirrors[mi - levelData.mirrors.size()] : levelData.mirrors[mi];
+            const std::vector<ScreenSpan>* open = moving ? nullptr : &view.visibility->mirrorSpans[mi];
+            if (moving ? !inFrustum(view, m.center, m.radius) : open->empty()) {
+                continue;
+            }
+            float distSq = (m.center - view.location).sizeSquared();
+            float maxMirrorDist = 1600.0f + m.radius;
+            if (distSq > maxMirrorDist * maxMirrorDist) {
+                continue;
+            }
+            sortedMirrors.emplace_back(distSq, mi);
+        }
+        std::sort(sortedMirrors.begin(), sortedMirrors.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+        for (const auto& [distSq, mirrorIndex] : sortedMirrors) {
+            (void)distSq;
             if (mirrorsDrawn >= 6) {
                 break;
             }
-#endif
+            bool moving = mirrorIndex >= levelData.mirrors.size();
+            const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - levelData.mirrors.size()] : levelData.mirrors[mirrorIndex];
+#else
+        for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
             bool moving = mirrorIndex >= levelData.mirrors.size();
             const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - levelData.mirrors.size()] : levelData.mirrors[mirrorIndex];
             const std::vector<ScreenSpan>* open = moving ? nullptr : &view.visibility->mirrorSpans[mirrorIndex];
             if (moving ? !inFrustum(view, mirror.center, mirror.radius) : open->empty()) {
-                continue;
-            }
-#ifdef __vita__
-            float maxMirrorDist = 1600.0f + mirror.radius;
-            if ((mirror.center - view.location).sizeSquared() > maxMirrorDist * maxMirrorDist) {
                 continue;
             }
 #endif
@@ -3514,7 +3533,7 @@ namespace dx {
             coronaTime = currentTime;
         }
 #ifdef __vita__
-        {
+        if ((sceneFrame % 3u) == 0u || coronaTime == currentTime) {
             float delta = static_cast<float>(3.0 * (currentTime - coronaTime));
             coronaTime = currentTime;
             for (CoronaLight& corona : coronas) {
@@ -3529,10 +3548,16 @@ namespace dx {
             int32_t permeating = model->leaves[static_cast<size_t>(leaf)].permeating;
             if (permeating >= 0) {
                 for (size_t i = static_cast<size_t>(permeating); i < model->lights.size() && model->lights[i]; i++) {
-                    addCorona(model->lights[i], view.location, delta, free, viewportActor);
+                    UObject* light = model->lights[i];
+                    if (light && light->data && !light->destroyed && actor::bCorona(light) && actor::Skin(light) && !actor::bDeleteMe(light)) {
+                        addCorona(light, view.location, delta, free, viewportActor);
+                    }
                 }
             }
-            for (UObject* light : lights) {
+            for (UObject* light : nonStaticLights) {
+                if (!light || !light->data || light->destroyed || !actor::bCorona(light) || !actor::Skin(light) || actor::bDeleteMe(light)) {
+                    continue;
+                }
                 if ((actor::bStatic(light) || actor::bNoDelete(light)) && !actor::bDynamicLight(light)) {
                     continue;
                 }
