@@ -154,6 +154,7 @@ namespace dx {
         struct VitaVisCache {
             UModel* model = nullptr;
             uint64_t zoneMask = 0;
+            bool mirrored = false;
             Vector eye;
             Vector fwd;
             Vector right;
@@ -163,6 +164,7 @@ namespace dx {
         VitaVisCache portalVisCache[4];
         VitaVisCache skyVisCache;
         int portalVisNext = 0;
+        int vitaMirrorsDrawnThisFrame = 0;
 #endif
 
         struct FogCache {

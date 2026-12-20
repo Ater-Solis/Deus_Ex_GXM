@@ -73,6 +73,8 @@ namespace dx {
         NativeFunction bindNative(UFunction* function);
         void registerNative(int32_t index, NativeFunction function);
         void registerNative(std::string_view className, std::string_view functionName, NativeFunction function);
+        void registerAot(std::string_view fullPath, size_t expectedScriptSize, size_t expectedPropCount, AotFunction function);
+        AotFunction bindAot(UFunction* function);
         void callFunction(Frame& stack, UObject* context, UFunction* function, void* result);
         void execute(Frame& frame);
         UFunction* findFunction(UObject* object, Name functionName, bool global = false);

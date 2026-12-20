@@ -559,6 +559,12 @@ namespace dx::extension {
         }
     }
 
+    bool flagGetBool(UObject* flagBase, Name name)
+    {
+        uint8_t* source = flagBase ? valueOf(findFlag(flagBase, name, 0), 0) : nullptr;
+        return source && *reinterpret_cast<uint32_t*>(source) != 0;
+    }
+
     void registerFlagNatives()
     {
         vm::registerNative(1100, nativeSetBool);

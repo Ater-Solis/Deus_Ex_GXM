@@ -1477,6 +1477,24 @@ namespace dx {
             registerPawnNatives();
             registerMiscNatives();
         }
+
+        std::shared_ptr<const std::vector<UObject*>> cachedActorsOfClass(UClass* cls)
+        {
+#ifdef __vita__
+            return ::dx::cachedActorsOfClass(cls);
+#else
+            if (!World::current || !cls) {
+                return nullptr;
+            }
+            auto vec = std::make_shared<std::vector<UObject*>>();
+            for (UObject* a : world().actors) {
+                if (a && !a->destroyed && a->isA(cls)) {
+                    vec->push_back(a);
+                }
+            }
+            return vec;
+#endif
+        }
     }
 #ifdef __vita__
     void clearVitaAllActorsCache()

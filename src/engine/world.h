@@ -145,5 +145,6 @@ namespace dx {
         void initializeCore(const std::string& gameRoot);
         void registerEngineNatives();
         void registerDeusExNatives();
+        std::shared_ptr<const std::vector<UObject*>> cachedActorsOfClass(UClass* cls);
     }
 }

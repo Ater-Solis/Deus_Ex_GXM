@@ -1026,10 +1026,11 @@ namespace dx {
                 return;
             }
             bool backdrop = (flags & PF_FakeBackdrop) && levelData.hasBackdrop;
+            int32_t mirror = (view.recursion == 0 && (flags & PF_Mirrored)) ? levelData.nodeMirror[static_cast<size_t>(index)] : -1;
             bool occluder = backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
             const Vector& firstPt = model->points[static_cast<size_t>(model->verts[static_cast<size_t>(node.vertPool)].vertex)];
-            bool tooFarToOcclude = !backdrop && (firstPt - eye).sizeSquared() > 2400.0f * 2400.0f;
-            if ((!occluder || tooFarToOcclude) && occludedPolys == 0) {
+            bool tooFarToOcclude = !backdrop && mirror < 0 && (firstPt - eye).sizeSquared() > 2400.0f * 2400.0f;
+            if (!backdrop && mirror < 0 && (!occluder || tooFarToOcclude) && occludedPolys == 0) {
                 visibility->nodes.push_back(index);
                 visibility->nodeSequence.push_back(sequence++);
                 return;
@@ -1050,6 +1051,19 @@ namespace dx {
             }
             if (allBehind) {
                 return;
+            }
+            if (view.clipCount > 0) {
+                const Plane& cp = view.clipPlanes[0];
+                bool allBehindClip = true;
+                for (int32_t i = 0; i < count; i++) {
+                    if (distance(cp, clipA[i]) >= -0.5f) {
+                        allBehindClip = false;
+                        break;
+                    }
+                }
+                if (allBehindClip) {
+                    return;
+                }
             }
             Vector* input = clipA;
             if (needsNearClip) {
@@ -1086,12 +1100,17 @@ namespace dx {
             if (maxX < 0.0f || minX > static_cast<float>(spanWidth) || maxY < 0.0f || minY > static_cast<float>(spanHeight)) {
                 return;
             }
-            if (backdrop) {
+            if (mirror >= 0 || backdrop) {
                 scratchSpans.clear();
                 if (!spans.polygonVisible(screen, count, &scratchSpans)) {
                     return;
                 }
-                visibility->backdropSpans.insert(visibility->backdropSpans.end(), scratchSpans.begin(), scratchSpans.end());
+                if (mirror >= 0 && static_cast<size_t>(mirror) < visibility->mirrorSpans.size()) {
+                    std::vector<ScreenSpan>& target = visibility->mirrorSpans[static_cast<size_t>(mirror)];
+                    target.insert(target.end(), scratchSpans.begin(), scratchSpans.end());
+                } else if (backdrop) {
+                    visibility->backdropSpans.insert(visibility->backdropSpans.end(), scratchSpans.begin(), scratchSpans.end());
+                }
             } else if (occludedPolys > 0) {
                 int32_t x0 = static_cast<int32_t>(std::floor(minX)) - 1;
                 int32_t y0 = static_cast<int32_t>(std::floor(minY)) - 1;
@@ -1103,7 +1122,7 @@ namespace dx {
             }
             visibility->nodes.push_back(index);
             visibility->nodeSequence.push_back(sequence++);
-            if (occluder && !tooFarToOcclude && (side > 0 || twoSided) && (maxY - minY >= 2.0f) && (maxX - minX >= 2.0f)) {
+            if (view.recursion == 0 && occluder && !tooFarToOcclude && (side > 0 || twoSided) && (maxY - minY >= 2.0f) && (maxX - minX >= 2.0f)) {
                 pendingCounts.push_back(count);
                 pendingPoints.insert(pendingPoints.end(), screen, screen + count);
             }
@@ -1991,6 +2010,7 @@ namespace dx {
             for (size_t i : chain) {
                 mirror.hull.push_back(projected[i].second);
             }
+            boundingSphere(mirror.hull, mirror.center, mirror.radius);
             mirrorVertices.insert(mirrorVertices.end(), vertices.begin(), vertices.end());
             levelData.mirrors.push_back(mirror);
         }
@@ -2111,7 +2131,7 @@ namespace dx {
         }
         bool skyActive = levelData.hasBackdrop;
 #ifdef __vita__
-        bool mirrorsActive = (view.recursion < 1);
+        bool mirrorsActive = (view.recursion < 1 && vitaMirrorsDrawnThisFrame > 0);
 #else
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
 #endif
@@ -2128,15 +2148,19 @@ namespace dx {
             if (mirrorsActive && !levelData.mirrors.empty()) {
                 device->setBlend(BlendMode::Opaque);
                 device->setFlags(0);
+                device->setDepthWrite(true);
                 device->setColorWrite(false);
-                for (const PrebuiltBatch& pb : vis.opaqueBatches) {
-                    if (!pb.isMirror) {
-                        continue;
+                device->setCulling(false);
+                device->setPolygonOffset(true, -1.0f, -1.0f);
+                for (size_t mi = 0; mi < levelData.mirrors.size(); mi++) {
+                    if (mi < vis.mirrorSpans.size() && !vis.mirrorSpans[mi].empty()) {
+                        const MirrorSurface& m = levelData.mirrors[mi];
+                        if (view.zoneMask & (1ull << (m.zone & 63))) {
+                            device->drawStatic(levelData.mirrorVao, m.first, m.count);
+                        }
                     }
-                    const Batch& batch = levelData.batches[static_cast<size_t>(pb.batchIndex)];
-                    device->setCulling(!(batch.polyFlags & PF_TwoSided));
-                    device->drawStaticRanges(levelData.vao, vis.opaqueFirsts.data() + pb.rangeOffset, vis.opaqueCounts.data() + pb.rangeOffset, pb.rangeCount);
                 }
+                device->setPolygonOffset(false, 0.0f, 0.0f);
                 device->setColorWrite(true);
             }
             for (const PrebuiltBatch& pb : vis.opaqueBatches) {
@@ -2325,6 +2349,12 @@ namespace dx {
             device->setColorWrite(true);
             return;
         }
+#ifdef __vita__
+        bool mirrorBias = (view.recursion == 0 && vitaMirrorsDrawnThisFrame > 0 && (batch.polyFlags & PF_Mirrored) != 0);
+        if (mirrorBias) {
+            device->setPolygonOffset(true, -1.0f, -1.0f);
+        }
+#endif
         if ((batch.polyFlags & PF_Translucent) && (extra & SHADER_Lightmap) && renderMode != RenderMode::Unlit) {
             applyBlend(batch.polyFlags, 0);
             device->drawStaticRanges(geometry, firsts, counts, ranges);
@@ -2337,6 +2367,11 @@ namespace dx {
         } else {
             device->drawStaticRanges(geometry, firsts, counts, ranges);
         }
+#ifdef __vita__
+        if (mirrorBias) {
+            device->setPolygonOffset(false, 0.0f, 0.0f);
+        }
+#endif
         device->setScale(1, 1);
         if (renderMode == RenderMode::Textured) {
             drawFog(batch, view, onlyNode);
@@ -2442,11 +2477,12 @@ namespace dx {
         sky.recursion = frame.recursion + 1;
 #ifdef __vita__
         if (skyVisCache.visibility && skyVisCache.model == levelData.model && skyVisCache.zoneMask == sky.zoneMask
+            && skyVisCache.mirrored == sky.mirrored
             && (sky.location - skyVisCache.eye).sizeSquared() < 16.0f * 16.0f
-            && sky.axes.xAxis.dot(skyVisCache.fwd) > 0.96f) {
+            && sky.axes.xAxis.dot(skyVisCache.fwd) > 0.992f) {
             sky.visibility = skyVisCache.visibility;
         } else {
-            View skyWide = makeView(actor::Location(skyZone), axes, std::min(frame.fov + 12.0f, 120.0f), sceneNearPlane);
+            View skyWide = makeView(actor::Location(skyZone), axes, std::min(frame.fov + 20.0f, 125.0f), sceneNearPlane);
             skyWide.zoneMask = sky.zoneMask;
             skyWide.mirrored = sky.mirrored;
             skyWide.recursion = sky.recursion;
@@ -2458,6 +2494,7 @@ namespace dx {
                 sky.visibility = skyWide.visibility;
                 skyVisCache.model = levelData.model;
                 skyVisCache.zoneMask = sky.zoneMask;
+                skyVisCache.mirrored = sky.mirrored;
                 skyVisCache.eye = sky.location;
                 skyVisCache.fwd = sky.axes.xAxis;
                 skyVisCache.visibility = sky.visibility;
@@ -2521,7 +2558,7 @@ namespace dx {
         device->setDepthTest(true);
         device->setDepthFunc(DepthFunc::Always);
 #ifdef DX_VITA_GXM
-        device->setDepthRange(0.9999f, 1.0f);
+        device->setDepthRange(0.999999f, 1.0f);
 #else
         device->setDepthRange(1.0f, 1.0f);
 #endif
@@ -2553,7 +2590,7 @@ namespace dx {
 #endif
         for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
 #ifdef __vita__
-            if (mirrorsDrawn >= 8) {
+            if (mirrorsDrawn >= 6) {
                 break;
             }
 #endif
@@ -2563,6 +2600,12 @@ namespace dx {
             if (moving ? !inFrustum(view, mirror.center, mirror.radius) : open->empty()) {
                 continue;
             }
+#ifdef __vita__
+            float maxMirrorDist = 1600.0f + mirror.radius;
+            if ((mirror.center - view.location).sizeSquared() > maxMirrorDist * maxMirrorDist) {
+                continue;
+            }
+#endif
             if (!(view.zoneMask & (1ull << (mirror.zone & 63)))) {
                 continue;
             }
@@ -2671,6 +2714,7 @@ namespace dx {
             drawFrameContent(child, actors, nullptr, false);
 #ifdef __vita__
             mirrorsDrawn++;
+            vitaMirrorsDrawnThisFrame = mirrorsDrawn;
 #endif
         }
     }
@@ -3046,7 +3090,7 @@ namespace dx {
                 device->setPan(0, 0);
                 device->setEye(view.location, forward);
                 device->bindTexture(info->id);
-                device->setPolygonOffset(true, -1.0f, -1.0f);
+                device->setPolygonOffset(true, -2.0f, -2.0f);
                 started = true;
             }
             device->drawStatic(levelData.detailVao, first, count);
@@ -7074,12 +7118,10 @@ namespace dx {
                     }
                     return 0;
                 };
-                int origMask = sceKernelGetThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF);
-                if (sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, 0x80000) >= 0) {
-                    hasCore3 = true;
-                    sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, origMask);
-                }
-                int numWorkers = hasCore3 ? 3 : 2;
+                // Keep Core 3 (0x80000) dedicated to AsyncVisThread and Vita OS so
+                // prepose workers never contend with visibility or stall on Core 3 preemption.
+                hasCore3 = false;
+                int numWorkers = 2;
                 const int masks[3] = { 0x20000, 0x40000, 0x80000 };
                 const char* names[3] = { "pose_w0", "pose_w1", "pose_w2" };
                 for (int k = 0; k < numWorkers; k++) {
@@ -7817,7 +7859,7 @@ namespace dx {
             }
             // Bypass 1-frame-lagged BSP leaf occlusion for nearby actors (already zone + frustum culled)
             // so meshes never pop in when sprinting around boxes, staircases, or wall corners.
-            if (isPortal || distSq >= 450.0f * 450.0f) {
+            if (view.recursion == 0 && (isPortal || distSq >= 450.0f * 450.0f)) {
                 if (entry.cachedLeaf == -2 || loc.x != entry.lastLoc.x || loc.y != entry.lastLoc.y || loc.z != entry.lastLoc.z) {
                     entry.lastLoc = loc;
                     entry.cachedLeaf = pointLeaf(loc);
@@ -8272,7 +8314,7 @@ namespace dx {
                                     if (drawn) {
                                         int32_t mirror = (flags & PF_Mirrored) ? self->levelData.nodeMirror[static_cast<size_t>(plane)] : -1;
                                         bool backdrop = (flags & PF_FakeBackdrop) && self->levelData.hasBackdrop;
-                                        bool occluder = mirror >= 0 || backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
+                                        bool occluder = backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
                                         const Vector& firstPt = model->points[static_cast<size_t>(model->verts[static_cast<size_t>(pn.vertPool)].vertex)];
                                         bool tooFar = !backdrop && mirror < 0 && (firstPt - eye).sizeSquared() > 1200.0f * 1200.0f;
                                         // Parent BSP node AABB already passed frustum + SpanBuffer test; skip per-polygon clip/project for far or non-occluder polys
@@ -8764,10 +8806,13 @@ namespace dx {
         }
         if (fullFrame) {
             vitaProf.skyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSky0).count();
+            vitaMirrorsDrawnThisFrame = 0;
             if ((!levelData.mirrors.empty() || !moverMirrors.empty()) && !wireframe) {
                 drawMirrors(view, actors);
-                device->setDepthWrite(true);
-                device->clear(false, true, 1.0f);
+                if (vitaMirrorsDrawnThisFrame > 0) {
+                    device->setDepthWrite(true);
+                    device->clear(false, true, 1.0f);
+                }
             }
             collectVolumetrics(view);
         }

@@ -1,0 +1,1758 @@
+#include "core/objects.h"
+#include "core/vm.h"
+#include "deusex/deusex.h"
+#include "engine/actor.h"
+#include "engine/ai.h"
+#include "engine/props_consys.h"
+#include "engine/props_deusex.h"
+#include "engine/props_extension.h"
+#include "engine/world.h"
+#include "extension/internal.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+
+namespace dx {
+    namespace {
+        inline World& world()
+        {
+            return *World::current;
+        }
+
+        inline float lastRendered(UObject* actor)
+        {
+            if (!actor || !World::current) {
+                return 0.0f;
+            }
+            float last = world().timeSeconds - actor::LastRenderTime(actor);
+            return last > 0.0f ? last : 0.0f;
+        }
+
+        inline UObject* getPlayerPawn()
+        {
+            return World::current ? world().localPlayer : nullptr;
+        }
+
+        inline UObject* dynCast(UObject* obj, UClass* cls)
+        {
+            return (obj && cls && obj->isA(cls)) ? obj : nullptr;
+        }
+
+        inline float fastRand01()
+        {
+            static uint32_t state = 0x12345678u;
+            state = state * 1664525u + 1013904223u;
+            return static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+        }
+
+        inline Vector fastVRand()
+        {
+            Vector v;
+            float sq = 0.0f;
+            for (int tries = 0; tries < 8; tries++) {
+                v.x = fastRand01() * 2.0f - 1.0f;
+                v.y = fastRand01() * 2.0f - 1.0f;
+                v.z = fastRand01() * 2.0f - 1.0f;
+                sq = v.sizeSquared();
+                if (sq > 1e-6f && sq <= 1.0f) {
+                    break;
+                }
+            }
+            if (sq > 1e-6f) {
+                float inv = 1.0f / std::sqrt(sq);
+                v.x *= inv;
+                v.y *= inv;
+                v.z *= inv;
+            }
+            return v;
+        }
+
+        inline bool iequalsPrefixBark(std::string_view conName, std::string_view ownerName)
+        {
+            const size_t ownerLen = ownerName.size();
+            const size_t targetLen = ownerLen + 5;
+            if (conName.size() < targetLen) {
+                return false;
+            }
+            for (size_t i = 0; i < ownerLen; i++) {
+                if (std::tolower(static_cast<unsigned char>(conName[i]))
+                    != std::tolower(static_cast<unsigned char>(ownerName[i]))) {
+                    return false;
+                }
+            }
+            static constexpr char suffix[5] = { '_', 'b', 'a', 'r', 'k' };
+            for (size_t i = 0; i < 5; i++) {
+                if (std::tolower(static_cast<unsigned char>(conName[ownerLen + i]))
+                    != static_cast<unsigned char>(suffix[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        inline float callFloatObj(UObject* self, Name fnName, UObject* arg0)
+        {
+            vm::Call c(self, fnName);
+            c.obj(arg0).run();
+            uint8_t* ret = c.returnValue();
+            return ret ? *reinterpret_cast<float*>(ret) : 0.0f;
+        }
+
+        inline UObject* callObj0(UObject* self, Name fnName)
+        {
+            vm::Call c(self, fnName);
+            c.run();
+            uint8_t* ret = c.returnValue();
+            return ret ? *reinterpret_cast<UObject**>(ret) : nullptr;
+        }
+
+        inline bool callBool0(UObject* self, Name fnName)
+        {
+            vm::Call c(self, fnName);
+            c.run();
+            uint8_t* ret = c.returnValue();
+            return ret && (*reinterpret_cast<uint32_t*>(ret) != 0);
+        }
+
+        inline bool callBoolObj(UObject* self, Name fnName, UObject* arg0)
+        {
+            vm::Call c(self, fnName);
+            c.obj(arg0).run();
+            uint8_t* ret = c.returnValue();
+            return ret && (*reinterpret_cast<uint32_t*>(ret) != 0);
+        }
+
+        inline bool callBoolObjObj(UObject* self, Name fnName, UObject* arg0, UObject* arg1)
+        {
+            vm::Call c(self, fnName);
+            c.obj(arg0).obj(arg1).run();
+            uint8_t* ret = c.returnValue();
+            return ret && (*reinterpret_cast<uint32_t*>(ret) != 0);
+        }
+
+        inline bool callBoolObjInt(UObject* self, Name fnName, UObject* arg0, int32_t arg1)
+        {
+            vm::Call c(self, fnName);
+            c.obj(arg0).i(arg1).run();
+            uint8_t* ret = c.returnValue();
+            return ret && (*reinterpret_cast<uint32_t*>(ret) != 0);
+        }
+
+        inline size_t propOffsetOrZero(UClass* cls, const char* propName)
+        {
+            if (!cls) {
+                return 0;
+            }
+            UProperty* p = cls->findProperty(Name(propName));
+            return p ? p->offset : 0;
+        }
+
+        // =========================================================================
+        // 1. DeusEx.ScriptedPawn.CheckEnemyPresence (script=897, props=20)
+        // =========================================================================
+        void aotScriptedPawnCheckEnemyPresence(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offDelta = 0;
+            static size_t offCheckPlayer = 0;
+            static size_t offCheckOther = 0;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offDelta = fn->params[0]->offset;
+                offCheckPlayer = fn->params[1]->offset;
+                offCheckOther = fn->params[2]->offset;
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+
+            const float deltaSeconds = *reinterpret_cast<const float*>(locals + offDelta);
+            const bool bCheckPlayer = *reinterpret_cast<const uint32_t*>(locals + offCheckPlayer) != 0;
+            const bool bCheckOther = *reinterpret_cast<const uint32_t*>(locals + offCheckOther) != 0;
+
+            bool bValid = false;
+            bool bCanSee = false;
+
+            if (scriptedpawn::bReactPresence(self) && scriptedpawn::bLookingForEnemy(self) && !scriptedpawn::bNoNegativeAlliances(self)) {
+                bool bCheck = false;
+                if (!scriptedpawn::PotentialEnemyAlliance(self).none()) {
+                    bCheck = true;
+                } else {
+                    static UProperty* propAlliances = nullptr;
+                    static size_t offLevel = 0;
+                    static size_t offAgitation = 0;
+                    static size_t elemSize = 0;
+                    if (__builtin_expect(!propAlliances, 0)) {
+                        propAlliances = self->cls->findProperty(Name("AlliancesEx"));
+                        if (propAlliances && propAlliances->structType) {
+                            elemSize = propAlliances->elementSize();
+                            if (UProperty* p = propAlliances->structType->findProperty(Name("AllianceLevel"))) {
+                                offLevel = p->offset;
+                            }
+                            if (UProperty* p = propAlliances->structType->findProperty(Name("AgitationLevel"))) {
+                                offAgitation = p->offset;
+                            }
+                        }
+                    }
+                    if (propAlliances) {
+                        const uint8_t* base = self->data + propAlliances->offset;
+                        for (int32_t i = 0; i < 16; i++) {
+                            const uint8_t* entry = base + static_cast<size_t>(i) * elemSize;
+                            float level = *reinterpret_cast<const float*>(entry + offLevel);
+                            float agitation = *reinterpret_cast<const float*>(entry + offAgitation);
+                            if (level < 0.0f || agitation >= 1.0f) {
+                                bCheck = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (bCheck) {
+                    bValid = true;
+                    scriptedpawn::CyclePeriod(self) += deltaSeconds;
+                    int32_t count = 0;
+                    int32_t checked = 0;
+                    int32_t& cycleIdx = scriptedpawn::cycleIndex(self);
+                    const int32_t lastCycle = cycleIdx;
+
+                    auto pawns = engine::cachedActorsOfClass(engineClasses().pawn);
+                    const size_t total = pawns ? pawns->size() : 0;
+                    size_t slot = (cycleIdx >= 0 && static_cast<size_t>(cycleIdx) < total) ? static_cast<size_t>(cycleIdx) : 0;
+                    size_t scanned = 0;
+
+                    static const Name nameComputeVis("ComputeActorVisibility");
+                    static const Name nameIncreaseAgit("IncreaseAgitation");
+
+                    while (pawns && scanned < total) {
+                        if (slot >= total) {
+                            slot = 0;
+                        }
+                        UObject* candidate = (*pawns)[slot++];
+                        scanned++;
+                        if (!candidate || candidate->destroyed) {
+                            continue;
+                        }
+                        cycleIdx = static_cast<int32_t>(slot);
+
+                        bool bValidEnemy = deusex::isValidEnemy(self, candidate, true);
+                        bool bPotentialEnemy = false;
+                        if (!bValidEnemy && scriptedpawn::PotentialEnemyTimer(self) > 0.0f) {
+                            if (scriptedpawn::PotentialEnemyAlliance(self) == pawn::Alliance(candidate)) {
+                                bPotentialEnemy = true;
+                            }
+                        }
+
+                        if (bValidEnemy || bPotentialEnemy) {
+                            count++;
+                            const bool bPlayer = isPlayerPawn(candidate);
+                            if ((bPlayer && bCheckPlayer) || (!bPlayer && bCheckOther)) {
+                                float visArg = callFloatObj(self, nameComputeVis, candidate);
+                                float visibility = aiCanSee(self, candidate, visArg, true, true, true, true);
+                                if (visibility > 0.0f) {
+                                    if (bPotentialEnemy) {
+                                        vm::Call(self, nameIncreaseAgit).obj(candidate).f(1.0f).run();
+                                        scriptedpawn::PotentialEnemyAlliance(self) = Name();
+                                        scriptedpawn::PotentialEnemyTimer(self) = 0.0f;
+                                        bValidEnemy = deusex::isValidEnemy(self, candidate, true);
+                                    }
+                                    if (bValidEnemy) {
+                                        visibility += pawn::VisibilityThreshold(self);
+                                        float candidateDist = (actor::Location(self) - actor::Location(candidate)).size();
+                                        if (!scriptedpawn::CycleCandidate(self) || scriptedpawn::CycleDistance(self) > candidateDist) {
+                                            scriptedpawn::CycleCandidate(self) = candidate;
+                                            scriptedpawn::CycleDistance(self) = candidateDist;
+                                        }
+                                        if (!bPlayer) {
+                                            scriptedpawn::CycleCumulative(self) += 100000.0f;
+                                        } else {
+                                            scriptedpawn::CycleCumulative(self) += visibility;
+                                        }
+                                    }
+                                }
+                            }
+                            if (count >= 1) {
+                                break;
+                            }
+                        }
+
+                        checked++;
+                        if (checked > 20) {
+                            break;
+                        }
+                    }
+
+                    if (lastCycle >= cycleIdx) {
+                        static const Name nameCheckCycle("CheckCycle");
+                        static const Name nameSetDistress("SetDistressTimer");
+                        static const Name nameSetEnemy("SetEnemy");
+                        UObject* cycleEnemy = callObj0(self, nameCheckCycle);
+                        if (cycleEnemy) {
+                            vm::Call(self, nameSetDistress).run();
+                            vm::Call(self, nameSetEnemy).obj(cycleEnemy).f(0.0f).b(true).run();
+                            bCanSee = true;
+                        }
+                    }
+                } else {
+                    scriptedpawn::bNoNegativeAlliances(self) = 1;
+                }
+            }
+
+            static const Name nameSeeking("Seeking");
+            static const Name nameUpdateReaction("UpdateReactionLevel");
+            bool bAlert = (scriptedpawn::EnemyReadiness(self) > 0.0f)
+                || (vm::stateName(self) == nameSeeking)
+                || (scriptedpawn::bDistressed(self) != 0);
+            vm::Call(self, nameUpdateReaction).b(bAlert).f(deltaSeconds).run();
+
+            if (!bValid) {
+                scriptedpawn::CycleCumulative(self) = 0.0f;
+                scriptedpawn::CyclePeriod(self) = 0.0f;
+                scriptedpawn::CycleCandidate(self) = nullptr;
+                scriptedpawn::CycleDistance(self) = 0.0f;
+                scriptedpawn::CycleTimer(self) = 0.0f;
+            }
+
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = bCanSee ? 1u : 0u;
+        }
+
+        // =========================================================================
+        // 2. DeusEx.ScriptedPawn.CheckCarcassPresence (script=868, props=16)
+        // =========================================================================
+        void aotScriptedPawnCheckCarcassPresence(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = 0u;
+
+            const bool bFear = scriptedpawn::bFearCarcass(self) != 0;
+            const bool bHate = scriptedpawn::bHateCarcass(self) != 0;
+            const bool bReact = scriptedpawn::bReactCarcass(self) != 0;
+            const int32_t maxCarcassCount = (bFear && !bHate && !bReact) ? 1 : 4;
+
+            if (!((bHate || bReact || bFear) && scriptedpawn::NumCarcasses(self) < maxCarcassCount)) {
+                return;
+            }
+            if (!(scriptedpawn::CarcassCheckTimer(self) <= 0.0f)) {
+                return;
+            }
+
+            constexpr float maxCarcassDist = 1200.0f;
+            constexpr float maxCarcassDistSq = maxCarcassDist * maxCarcassDist;
+            scriptedpawn::CarcassCheckTimer(self) = 0.1f;
+
+            UObject* carcass = nullptr;
+            Name killerAlliance;
+            Name killedAlliance;
+            Name carcassName;
+
+            int32_t& bodyIdx = scriptedpawn::BodyIndex(self);
+            const int32_t lastCycle = bodyIdx;
+
+            static UClass* carcassClass = nullptr;
+            if (__builtin_expect(!carcassClass, 0)) {
+                carcassClass = objects::findClass("DeusEx.DeusExCarcass");
+            }
+            static const Name nameGetCarcassData("GetCarcassData");
+            static const Name nameComputeVis("ComputeActorVisibility");
+
+            auto callGetCarcassData = [&](UObject* target) -> bool {
+                vm::Call c(self, nameGetCarcassData);
+                c.obj(target).n(killerAlliance).n(killedAlliance).n(carcassName).b(true).run();
+                uint8_t* p1 = c.parameter(1);
+                uint8_t* p2 = c.parameter(2);
+                uint8_t* p3 = c.parameter(3);
+                if (p1) killerAlliance = *reinterpret_cast<Name*>(p1);
+                if (p2) killedAlliance = *reinterpret_cast<Name*>(p2);
+                if (p3) carcassName = *reinterpret_cast<Name*>(p3);
+                uint8_t* ret = c.returnValue();
+                return ret && (*reinterpret_cast<uint32_t*>(ret) != 0);
+            };
+
+            auto bodies = carcassClass ? engine::cachedActorsOfClass(carcassClass) : nullptr;
+            const size_t total = bodies ? bodies->size() : 0;
+            size_t slot = (bodyIdx >= 0 && static_cast<size_t>(bodyIdx) < total) ? static_cast<size_t>(bodyIdx) : 0;
+            size_t scanned = 0;
+
+            while (bodies && scanned < total) {
+                if (slot >= total) {
+                    slot = 0;
+                }
+                UObject* body = (*bodies)[slot++];
+                scanned++;
+                if (!body || body->destroyed) {
+                    continue;
+                }
+                bodyIdx = static_cast<int32_t>(slot);
+
+                if (actor::Physics(body) == PHYS_Falling) {
+                    continue;
+                }
+                if ((actor::Location(body) - actor::Location(self)).sizeSquared() >= maxCarcassDistSq) {
+                    continue;
+                }
+                if (!callGetCarcassData(body)) {
+                    continue;
+                }
+                float visArg = callFloatObj(self, nameComputeVis, body);
+                float visibility = aiCanSee(self, body, visArg, true, true, true, true);
+                if (visibility > 0.0f) {
+                    carcass = body;
+                }
+                break;
+            }
+
+            if (lastCycle >= bodyIdx && !carcass) {
+                UObject* player = dynCast(getPlayerPawn(), engineClasses().deusExPlayer);
+                if (player) {
+                    if ((actor::Location(player) - actor::Location(self)).sizeSquared() < maxCarcassDistSq) {
+                        if (callGetCarcassData(player)) {
+                            float visArg = callFloatObj(self, nameComputeVis, player);
+                            float visibility = aiCanSee(self, player, visArg, true, true, true, true);
+                            if (visibility > 0.0f) {
+                                carcass = player;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!carcass) {
+                return;
+            }
+
+            scriptedpawn::CarcassTimer(self) = 120.0f;
+            deusex::addCarcass(self, carcassName);
+
+            if (!scriptedpawn::bLookingForCarcass(self)) {
+                return;
+            }
+
+            UObject* killer = nullptr;
+            static const Name namePlayer("Player");
+            if (killerAlliance == namePlayer) {
+                killer = getPlayerPawn();
+            } else {
+                UObject* bestKiller = nullptr;
+                float bestDistSq = 0.0f;
+                auto pawns = engine::cachedActorsOfClass(engineClasses().pawn);
+                if (pawns) {
+                    for (UObject* p : *pawns) {
+                        if (!p || p->destroyed) {
+                            continue;
+                        }
+                        if (pawn::Alliance(p) == killerAlliance) {
+                            float distSq = (actor::Location(p) - actor::Location(self)).sizeSquared();
+                            if (!bestKiller || bestDistSq > distSq) {
+                                bestKiller = p;
+                                bestDistSq = distSq;
+                            }
+                        }
+                    }
+                }
+                killer = bestKiller;
+            }
+
+            if (bHate) {
+                scriptedpawn::PotentialEnemyAlliance(self) = killerAlliance;
+                scriptedpawn::PotentialEnemyTimer(self) = 15.0f;
+                scriptedpawn::bNoNegativeAlliances(self) = 0;
+            }
+            if (bFear) {
+                static const Name nameIncreaseFear("IncreaseFear");
+                vm::Call(self, nameIncreaseFear).obj(killer).f(2.0f).run();
+            }
+
+            static const Name nameIsFearful("IsFearful");
+            static const Name nameSetDistress("SetDistressTimer");
+            if (bFear && callBool0(self, nameIsFearful) && !deusex::isValidEnemy(self, killer, true)) {
+                static const Name nameSetEnemy("SetEnemy");
+                static const Name nameFleeing("Fleeing");
+                vm::Call(self, nameSetDistress).run();
+                vm::Call(self, nameSetEnemy).obj(killer).skip().b(true).run();
+                vm::gotoState(self, nameFleeing);
+            } else {
+                static const Name nameSetSeek("SetSeekLocation");
+                static const Name nameHandleEnemy("HandleEnemy");
+                vm::Call(self, nameSetDistress).run();
+                vm::Call(self, nameSetSeek).obj(killer).v(actor::Location(carcass)).byte(4).run();
+                vm::Call(self, nameHandleEnemy).run();
+            }
+        }
+
+        // =========================================================================
+        // 3. DeusEx.ScriptedPawn.CheckBeamPresence (script=371, props=5)
+        // =========================================================================
+        void aotScriptedPawnCheckBeamPresence(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = 0u;
+
+            if (!scriptedpawn::bReactPresence(self) || !scriptedpawn::bLookingForEnemy(self)) {
+                return;
+            }
+            if (!(scriptedpawn::BeamCheckTimer(self) <= 0.0f)) {
+                return;
+            }
+            if (!(lastRendered(self) < 5.0f)) {
+                return;
+            }
+
+            scriptedpawn::BeamCheckTimer(self) = 1.0f;
+            UObject* player = dynCast(getPlayerPawn(), engineClasses().deusExPlayer);
+            if (!player) {
+                return;
+            }
+
+            bool bReactToBeam = false;
+            if (deusex::isValidEnemy(self, player, true)) {
+                static UClass* beamClass = nullptr;
+                if (__builtin_expect(!beamClass, 0)) {
+                    beamClass = objects::findClass("DeusEx.Beam");
+                }
+                auto beams = beamClass ? engine::cachedActorsOfClass(beamClass) : nullptr;
+                if (beams && !beams->empty()) {
+                    const Vector selfLoc = actor::Location(self);
+                    for (UObject* beamActor : *beams) {
+                        if (!beamActor || beamActor->destroyed) {
+                            continue;
+                        }
+                        const float reach = 1200.0f + actor::CollisionRadius(beamActor);
+                        const Vector delta = actor::Location(beamActor) - selfLoc;
+                        if (!(delta.sizeSquared() < reach * reach)) {
+                            continue;
+                        }
+                        if (actor::Owner(beamActor) == player
+                            && actor::LightType(beamActor) != 0
+                            && actor::LightBrightness(beamActor) > 32) {
+                            const float lightDist = static_cast<float>((static_cast<int32_t>(actor::LightRadius(beamActor)) + 1) * 25);
+                            if (delta.sizeSquared() < lightDist * lightDist) {
+                                bReactToBeam = true;
+                            } else if (aiCanSee(self, beamActor, 1.0f, false, true, false, false) > 0.0f) {
+                                Vector eyeLoc = selfLoc;
+                                eyeLoc.z += pawn::BaseEyeHeight(self);
+                                if (World::current && world().fastLineCheck(actor::Location(beamActor), eyeLoc)) {
+                                    bReactToBeam = true;
+                                }
+                            }
+                        }
+                        if (bReactToBeam) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (bReactToBeam) {
+                static const Name nameHandleSighting("HandleSighting");
+                vm::Call(self, nameHandleSighting).obj(player).run();
+            }
+        }
+
+        // =========================================================================
+        // 4. DeusEx.ScriptedPawn.Tick (script=560, props=9)
+        // =========================================================================
+        void aotScriptedPawnTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offDelta = fn->params[0]->offset;
+                layoutInit = true;
+            }
+            const float deltaTime = *reinterpret_cast<const float*>(locals + offDelta);
+
+            UObject* player = dynCast(getPlayerPawn(), engineClasses().deusExPlayer);
+            bool bDoLowPriority = true;
+            bool bCheckPlayer = true;
+            bool bCheckOther = true;
+
+            if (scriptedpawn::bTickVisibleOnly(self)) {
+                const float dist = actor::DistanceFromPlayer(self);
+                if (dist > 1200.0f) {
+                    bDoLowPriority = false;
+                }
+                if (dist > 2500.0f) {
+                    bCheckPlayer = false;
+                }
+                if (dist > 600.0f && lastRendered(self) >= 5.0f) {
+                    bCheckOther = false;
+                }
+            }
+
+            if (scriptedpawn::bStandInterpolation(self)) {
+                static const Name nameUpdateStanding("UpdateStanding");
+                vm::Call(self, nameUpdateStanding).f(deltaTime).run();
+            }
+
+            if (pawn::bOnFire(self) && pawn::Health(self) > 0) {
+                static const Name nameBurning("Burning");
+                static const Name nameTakingHit("TakingHit");
+                static const Name nameRubbingEyes("RubbingEyes");
+                Name st = vm::stateName(self);
+                if (st != nameBurning && st != nameTakingHit && st != nameRubbingEyes) {
+                    vm::gotoState(self, nameBurning);
+                }
+            } else {
+                if (bDoLowPriority && player) {
+                    static const Name nameConv("Conversation");
+                    static const Name nameFPConv("FirstPersonConversation");
+                    Name st = vm::stateName(self);
+                    if (st != nameConv && st != nameFPConv) {
+                        static const Name nameStartConv("StartConversation");
+                        vm::Call(player, nameStartConv).obj(self).byte(3).run();
+                    }
+                }
+
+                static const Name nameCheckEnemy("CheckEnemyPresence");
+                vm::Call checkEnemy(self, nameCheckEnemy);
+                checkEnemy.f(deltaTime).b(bCheckPlayer).b(bCheckOther).run();
+                uint8_t* enemyRet = checkEnemy.returnValue();
+                if (enemyRet && *reinterpret_cast<uint32_t*>(enemyRet) != 0) {
+                    static const Name nameHandleEnemy("HandleEnemy");
+                    vm::Call(self, nameHandleEnemy).run();
+                } else {
+                    static const Name nameCheckBeam("CheckBeamPresence");
+                    vm::Call(self, nameCheckBeam).f(deltaTime).run();
+                    if (bDoLowPriority || lastRendered(self) < 5.0f) {
+                        static const Name nameCheckCarcass("CheckCarcassPresence");
+                        vm::Call(self, nameCheckCarcass).f(deltaTime).run();
+                    }
+                }
+            }
+
+            const PointRegion& headReg = *reinterpret_cast<const PointRegion*>(pawn::HeadRegion(self));
+            if (headReg.zone && zoneinfo::bWaterZone(headReg.zone) && scriptedpawn::bSpawnBubbles(self) && bDoLowPriority) {
+                scriptedpawn::swimBubbleTimer(self) += deltaTime;
+                if (scriptedpawn::swimBubbleTimer(self) >= 0.2f) {
+                    scriptedpawn::swimBubbleTimer(self) = 0.0f;
+                    if (fastRand01() < 0.4f) {
+                        Vector loc = actor::Location(self) + fastVRand() * 4.0f;
+                        loc.z += actor::CollisionHeight(self) * 0.9f;
+                        static UClass* bubbleClass = nullptr;
+                        if (__builtin_expect(!bubbleClass, 0)) {
+                            bubbleClass = objects::findClass("DeusEx.AirBubble");
+                        }
+                        if (bubbleClass && World::current) {
+                            world().spawn(bubbleClass, self, Name(), loc, actor::Rotation(self), nullptr, false, actor::Instigator(self));
+                        }
+                    }
+                }
+            }
+
+            static const Name nameUpdatePoison("UpdatePoison");
+            vm::Call(self, nameUpdatePoison).f(deltaTime).run();
+        }
+
+        // =========================================================================
+        // 5. DeusEx.DeusExPlayer.GetActiveConversation (script=889, props=7)
+        // =========================================================================
+        void aotDeusExPlayerGetActiveConversation(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offInvokeActor = 0;
+            static size_t offInvokeMethod = 0;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offInvokeActor = fn->params[0]->offset;
+                offInvokeMethod = fn->params[1]->offset;
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+
+            UObject* invokeActor = *reinterpret_cast<UObject**>(locals + offInvokeActor);
+            const uint8_t invokeMethod = locals[offInvokeMethod];
+            UObject*& retObj = *reinterpret_cast<UObject**>(locals + offReturn);
+
+            UObject* flagBase = playerpawnext::FlagBase(self);
+            if (!invokeActor || !flagBase) {
+                retObj = nullptr;
+                return;
+            }
+
+            UObject* level = actor::Level(self);
+            const float timeSeconds = level ? levelinfo::TimeSeconds(level) : 0.0f;
+            const float lastEndTime = actor::LastConEndTime(invokeActor);
+            if (lastEndTime != 0.0f && (timeSeconds - lastEndTime) < 1.0f) {
+                retObj = nullptr;
+                return;
+            }
+
+            static UClass* conListItemClass = nullptr;
+            if (__builtin_expect(!conListItemClass, 0)) {
+                conListItemClass = objects::findClass("ConSys.ConListItem");
+            }
+
+            UObject* item = dynCast(actor::ConListItems(invokeActor), conListItemClass);
+            UObject* con = nullptr;
+            bool bAbort = true;
+
+            static const Name nameCheckRadius("CheckConversationInvokeRadius");
+            static const Name nameCheckHeight("CheckConversationHeightDifference");
+            static const Name nameCanSee("CanActorSeePlayer");
+            static const Name nameCheckFlags("CheckFlagRefs");
+
+            while (item) {
+                con = conlistitem::con(item);
+                bAbort = false;
+
+                if (!con) {
+                    bAbort = true;
+                } else {
+                    const Name conName = conversation::conName(con);
+                    const std::string& ownerName = conversation::conOwnerName(con);
+                    if (iequalsPrefixBark(conName.str(), ownerName)) {
+                        bAbort = true;
+                    }
+
+                    if (!bAbort) {
+                        switch (invokeMethod) {
+                        case 0:
+                        case 1:
+                            bAbort = !(conversation::bInvokeFrob(con) || conversation::bInvokeBump(con));
+                            break;
+                        case 2:
+                            bAbort = !conversation::bInvokeSight(con);
+                            break;
+                        case 3:
+                            if (conversation::bInvokeRadius(con)) {
+                                bAbort = !callBoolObjObj(self, nameCheckRadius, invokeActor, con);
+                                if (!bAbort
+                                    && (timeSeconds - deusexplayer::lastThirdPersonConvoTime(self)) < 10.0f
+                                    && deusexplayer::lastThirdPersonConvoActor(self) == invokeActor) {
+                                    bAbort = true;
+                                }
+                                if (!bAbort && conversation::lastPlayedTime(con) > 0.0f) {
+                                    bAbort = (timeSeconds - conversation::lastPlayedTime(con)) < 10.0f;
+                                }
+                                if (!bAbort
+                                    && (timeSeconds - deusexplayer::lastFirstPersonConvoTime(self)) < 5.0f
+                                    && deusexplayer::lastFirstPersonConvoActor(self) == invokeActor) {
+                                    bAbort = true;
+                                }
+                            } else {
+                                bAbort = true;
+                            }
+                            break;
+                        case 5:
+                        default:
+                            break;
+                        }
+                    }
+
+                    if (!bAbort) {
+                        bAbort = !callBoolObjInt(self, nameCheckHeight, invokeActor, 20);
+                        if (bAbort) {
+                            bAbort = !callBoolObj(self, nameCanSee, invokeActor);
+                        }
+                    }
+
+                    if (!bAbort && conversation::bDisplayOnce(con)) {
+                        char flagBuf[256];
+                        std::snprintf(flagBuf, sizeof(flagBuf), "%s_Played", conName.c_str());
+                        bAbort = extension::flagGetBool(flagBase, Name(flagBuf));
+                    }
+
+                    if (!bAbort) {
+                        bAbort = !callBoolObj(self, nameCheckFlags, conversation::flagRefList(con));
+                    }
+                }
+
+                if (!bAbort) {
+                    break;
+                }
+                item = conlistitem::Next(item);
+            }
+
+            retObj = bAbort ? nullptr : con;
+        }
+
+        // =========================================================================
+        // 6. DeusEx.DeusExDecoration.Tick (script=380, props=4)
+        // =========================================================================
+        void aotDeusExDecorationTick(UObject* self, uint8_t* /*locals*/, Frame& /*frame*/)
+        {
+            UObject* level = actor::Level(self);
+            if (deusexdecoration::bFloating(self)) {
+                const float timeSec = level ? levelinfo::TimeSeconds(level) : 0.0f;
+                const float ang = (2.0f * 3.142f * timeSec) / 4.0f;
+                Rotator rot = deusexdecoration::origRot(self);
+                rot.pitch += static_cast<int32_t>(std::sin(ang) * 512.0f);
+                rot.roll += static_cast<int32_t>(std::cos(ang) * 512.0f);
+                rot.yaw += static_cast<int32_t>(std::sin(ang) * 256.0f);
+                if (World::current) {
+                    CheckResult hit;
+                    world().moveActor(self, {}, rot, hit, false, false, false, false);
+                }
+            }
+
+            UObject* fly = deusexdecoration::flyGen(self);
+            if (fly) {
+                const Vector& loc = actor::Location(self);
+                const Rotator& rot = actor::Rotation(self);
+                const Vector& floc = actor::Location(fly);
+                const Rotator& frot = actor::Rotation(fly);
+                if (floc.x != loc.x || floc.y != loc.y || floc.z != loc.z
+                    || frot.pitch != rot.pitch || frot.yaw != rot.yaw || frot.roll != rot.roll) {
+                    if (World::current) {
+                        world().farMoveActor(fly, loc, false, false);
+                        CheckResult hit;
+                        world().moveActor(fly, {}, rot, hit, false, false, false, false);
+                    }
+                }
+            }
+
+            if (actor::ConListItems(self)) {
+                UObject* player = dynCast(getPlayerPawn(), engineClasses().deusExPlayer);
+                if (player) {
+                    static const Name nameStartConv("StartConversation");
+                    vm::Call(player, nameStartConv).obj(self).byte(3).run();
+                }
+            }
+
+            if (level && levelinfo::NetMode(level) != 0) {
+                Vector& vel = actor::Velocity(self);
+                const float spdSq = vel.sizeSquared();
+                if (spdSq > 0.0f && spdSq < 25.0f) {
+                    vel = {};
+                }
+            }
+        }
+
+        // =========================================================================
+        // 7. DeusEx.PawnGenerator.Tick (script=267, props=2)
+        // =========================================================================
+        struct PawnGenOffsets {
+            bool init = false;
+            size_t StatusTimer = 0;
+            size_t bDying = 0;
+            size_t PawnCount = 0;
+            size_t LastGenLocation = 0;
+            size_t LastGenRotation = 0;
+            size_t bActive = 0;
+            size_t TryTimer = 0;
+        };
+
+        void aotPawnGeneratorTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static PawnGenOffsets off;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!off.init, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offDelta = fn->params[0]->offset;
+                UClass* cls = self->cls;
+                off.StatusTimer = propOffsetOrZero(cls, "StatusTimer");
+                off.bDying = propOffsetOrZero(cls, "bDying");
+                off.PawnCount = propOffsetOrZero(cls, "PawnCount");
+                off.LastGenLocation = propOffsetOrZero(cls, "LastGenLocation");
+                off.LastGenRotation = propOffsetOrZero(cls, "LastGenRotation");
+                off.bActive = propOffsetOrZero(cls, "bActive");
+                off.TryTimer = propOffsetOrZero(cls, "TryTimer");
+                off.init = true;
+            }
+
+            const float deltaTime = *reinterpret_cast<const float*>(locals + offDelta);
+
+            static const Name nameSpawnScout("SpawnScout");
+            if (!callBool0(self, nameSpawnScout)) {
+                if (World::current) {
+                    world().destroy(self);
+                }
+                return;
+            }
+
+            float& statusTimer = *reinterpret_cast<float*>(self->data + off.StatusTimer);
+            statusTimer += deltaTime;
+            if (statusTimer > 1.0f) {
+                static const Name nameCheckPawnStatus("CheckPawnStatus");
+                vm::Call(self, nameCheckPawnStatus).run();
+                statusTimer = 0.0f;
+            }
+
+            const bool bDying = *reinterpret_cast<uint32_t*>(self->data + off.bDying) != 0;
+            const int32_t pawnCount = *reinterpret_cast<int32_t*>(self->data + off.PawnCount);
+            if (bDying && pawnCount <= 0) {
+                if (World::current) {
+                    world().destroy(self);
+                }
+                return;
+            }
+
+            if (pawnCount > 0) {
+                static const Name nameUpdateSumVel("UpdateSumVelocities");
+                vm::Call(self, nameUpdateSumVel).f(deltaTime).run();
+            }
+
+            const Vector& lastLoc = *reinterpret_cast<const Vector*>(self->data + off.LastGenLocation);
+            const Rotator& lastRot = *reinterpret_cast<const Rotator*>(self->data + off.LastGenRotation);
+            const Vector& curLoc = actor::Location(self);
+            const Rotator& curRot = actor::Rotation(self);
+            if (lastLoc.x != curLoc.x || lastLoc.y != curLoc.y || lastLoc.z != curLoc.z
+                || lastRot.pitch != curRot.pitch || lastRot.yaw != curRot.yaw || lastRot.roll != curRot.roll) {
+                static const Name nameComputeGround("ComputeGroundLocation");
+                static const Name nameSetAllHome("SetAllHome");
+                vm::Call(self, nameComputeGround).run();
+                vm::Call(self, nameSetAllHome).run();
+            }
+
+            const bool bActive = *reinterpret_cast<uint32_t*>(self->data + off.bActive) != 0;
+            if (bActive && !bDying) {
+                float& tryTimer = *reinterpret_cast<float*>(self->data + off.TryTimer);
+                if (tryTimer >= 0.0f) {
+                    tryTimer -= deltaTime;
+                }
+                if (tryTimer < 0.0f) {
+                    static const Name nameIsUnnecessary("IsActorUnnecessary");
+                    if (!callBoolObj(self, nameIsUnnecessary, self)) {
+                        static const Name nameGenPawn("GeneratePawn");
+                        vm::Call(self, nameGenPawn).run();
+                        tryTimer = 0.25f;
+                    } else {
+                        tryTimer = 0.0f;
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // 8. DeusEx.ParticleGenerator.Tick (script=571, props=2)
+        // =========================================================================
+        struct PartGenOffsets {
+            bool init = false;
+            size_t pLoc = 0;
+            size_t pRot = 0;
+            size_t proxy = 0;
+            size_t bDying = 0;
+            size_t bFrozen = 0;
+            size_t particleTexture = 0;
+            size_t RenderInterface = 0;
+            size_t bSpewing = 0;
+            size_t AttachTag = 0;
+            size_t Time = 0;
+            size_t checkTime = 0;
+            size_t Frequency = 0;
+            size_t SpawnSound = 0;
+            size_t numPerSpawn = 0;
+            UClass* particleIterClass = nullptr;
+        };
+
+        void aotParticleGeneratorTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static PartGenOffsets off;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!off.init, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offDelta = fn->params[0]->offset;
+                UClass* cls = self->cls;
+                off.pLoc = propOffsetOrZero(cls, "pLoc");
+                off.pRot = propOffsetOrZero(cls, "pRot");
+                off.proxy = propOffsetOrZero(cls, "proxy");
+                off.bDying = propOffsetOrZero(cls, "bDying");
+                off.bFrozen = propOffsetOrZero(cls, "bFrozen");
+                off.particleTexture = propOffsetOrZero(cls, "particleTexture");
+                off.RenderInterface = propOffsetOrZero(cls, "RenderInterface");
+                off.bSpewing = propOffsetOrZero(cls, "bSpewing");
+                off.AttachTag = propOffsetOrZero(cls, "AttachTag");
+                off.Time = propOffsetOrZero(cls, "Time");
+                off.checkTime = propOffsetOrZero(cls, "checkTime");
+                off.Frequency = propOffsetOrZero(cls, "Frequency");
+                off.SpawnSound = propOffsetOrZero(cls, "SpawnSound");
+                off.numPerSpawn = propOffsetOrZero(cls, "numPerSpawn");
+                off.particleIterClass = objects::findClass("DeusEx.ParticleIterator");
+                off.init = true;
+            }
+
+            const float deltaTime = *reinterpret_cast<const float*>(locals + offDelta);
+
+            if (actor::Role(self) == 4) {
+                *reinterpret_cast<Vector*>(self->data + off.pLoc) = actor::Location(self);
+                *reinterpret_cast<Rotator*>(self->data + off.pRot) = actor::Rotation(self);
+            }
+
+            UObject* proxy = *reinterpret_cast<UObject**>(self->data + off.proxy);
+            const bool bDying = *reinterpret_cast<uint32_t*>(self->data + off.bDying) != 0;
+            uint32_t& bFrozen = *reinterpret_cast<uint32_t*>(self->data + off.bFrozen);
+
+            if (proxy) {
+                if (bDying) {
+                    bFrozen = 0;
+                } else if (actor::DistanceFromPlayer(proxy) < 320.0f) {
+                    bFrozen = 0;
+                } else if (lastRendered(proxy) <= 2.0f) {
+                    bFrozen = 0;
+                } else {
+                    UObject* base = actor::Base(self);
+                    if (base && base != actor::Level(self) && lastRendered(base) <= 2.0f) {
+                        bFrozen = 0;
+                    } else {
+                        bFrozen = 1;
+                    }
+                }
+            } else {
+                bFrozen = 1;
+            }
+
+            float& lifeSpan = actor::LifeSpan(self);
+            if (lifeSpan > 0.0f && lifeSpan <= 1.0f) {
+                lifeSpan = 0.0f;
+                static const Name nameDelayedDestroy("DelayedDestroy");
+                vm::Call(self, nameDelayedDestroy).run();
+            }
+
+            if (bFrozen) {
+                return;
+            }
+
+            if (proxy) {
+                UObject* partTex = *reinterpret_cast<UObject**>(self->data + off.particleTexture);
+                if (actor::Texture(proxy) != partTex) {
+                    static const Name nameSetProxyData("SetProxyData");
+                    vm::Call(self, nameSetProxyData).run();
+                }
+            }
+
+            UObject* renderIface = dynCast(*reinterpret_cast<UObject**>(self->data + off.RenderInterface), off.particleIterClass);
+            if (renderIface) {
+                static const Name nameUpdate("Update");
+                vm::Call(renderIface, nameUpdate).f(deltaTime).run();
+            }
+
+            const bool bSpewing = *reinterpret_cast<uint32_t*>(self->data + off.bSpewing) != 0;
+            if (bDying || !bSpewing) {
+                return;
+            }
+
+            const Name attachTag = *reinterpret_cast<Name*>(self->data + off.AttachTag);
+            if (!attachTag.none() && !actor::Owner(self)) {
+                if (World::current) {
+                    world().destroy(self);
+                }
+            }
+
+            float& timeVal = *reinterpret_cast<float*>(self->data + off.Time);
+            const float checkTime = *reinterpret_cast<float*>(self->data + off.checkTime);
+            timeVal += deltaTime;
+            if (timeVal > checkTime) {
+                timeVal = 0.0f;
+                const float frequency = *reinterpret_cast<float*>(self->data + off.Frequency);
+                if (fastRand01() <= frequency) {
+                    UObject* spawnSound = *reinterpret_cast<UObject**>(self->data + off.SpawnSound);
+                    if (spawnSound) {
+                        static const Name namePlaySound("PlaySound");
+                        vm::Call(self, namePlaySound).obj(spawnSound).byte(1).skip().skip().f(1024.0f).run();
+                    }
+                    const int32_t numPerSpawn = *reinterpret_cast<int32_t*>(self->data + off.numPerSpawn);
+                    if (renderIface) {
+                        static const Name nameAddParticle("AddParticle");
+                        for (int32_t i = 0; i < numPerSpawn; i++) {
+                            vm::Call(renderIface, nameAddParticle).run();
+                        }
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // 9. Engine.Actor.SetInitialState (script=34, props=0)
+        // =========================================================================
+        void aotActorSetInitialState(UObject* self, uint8_t* /*locals*/, Frame& /*frame*/)
+        {
+            static const Name nameAuto("Auto");
+            Name initState = actor::InitialState(self);
+            vm::gotoState(self, !initState.none() ? initState : nameAuto);
+        }
+
+        // =========================================================================
+        // 10. DeusEx.DeusExWeapon.Tick (script=2414, props=8)
+        //     Fast-paths unequipped inventory weapons (95%+ of calls) in ~10ns;
+        //     delegates active drawn weapon to bytecode for 100% exact lock/recoil.
+        // =========================================================================
+        void aotDeusExWeaponTick(UObject* self, uint8_t* /*locals*/, Frame& frame)
+        {
+            UObject* owner = actor::Owner(self);
+            UObject* p = (owner && isPawn(owner)) ? owner : nullptr;
+            if (!p || pawn::Weapon(p) != self) {
+                deusexweapon::LockMode(self) = 0;
+                deusexweapon::MaintainLockTimer(self) = 0.0f;
+                deusexweapon::LockTarget(self) = nullptr;
+                deusexweapon::LockTimer(self) = 0.0f;
+                return;
+            }
+            frame.code = frame.node->script.data();
+            vm::execute(frame);
+        }
+
+        // =========================================================================
+        // 11. DeusEx.ScriptedPawn.AISafeToShoot (script=475, props=13)
+        // =========================================================================
+        void aotScriptedPawnAISafeToShoot(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offHitActor = 0;
+            static size_t offTraceEnd = 0;
+            static size_t offTraceStart = 0;
+            static size_t offExtent = 0;
+            static size_t offIgnoreLevel = 0;
+            static size_t offReturn = 0;
+            static UClass* dxDecoClass = nullptr;
+            static UClass* dxMoverClass = nullptr;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offHitActor = fn->params[0]->offset;
+                offTraceEnd = fn->params[1]->offset;
+                offTraceStart = fn->params[2]->offset;
+                offExtent = fn->params[3]->offset;
+                offIgnoreLevel = fn->params[4]->offset;
+                offReturn = fn->returnParm->offset;
+                dxDecoClass = objects::findClass("DeusEx.DeusExDecoration");
+                dxMoverClass = objects::findClass("DeusEx.DeusExMover");
+                layoutInit = true;
+            }
+
+            UObject*& hitActorOut = *reinterpret_cast<UObject**>(locals + offHitActor);
+            const Vector& traceEnd = *reinterpret_cast<const Vector*>(locals + offTraceEnd);
+            const Vector& traceStart = *reinterpret_cast<const Vector*>(locals + offTraceStart);
+            const Vector& extent = *reinterpret_cast<const Vector*>(locals + offExtent);
+            const bool bIgnoreLevel = *reinterpret_cast<const uint32_t*>(locals + offIgnoreLevel) != 0;
+
+            bool bSafe = true;
+            hitActorOut = nullptr;
+
+            if (World::current) {
+                UObject* level = actor::Level(self);
+                auto hits = world().multiLineCheck(traceStart, traceEnd, extent, nullptr, TRACE_AllColliding);
+                for (const CheckResult& hit : hits) {
+                    UObject* traceActor = hit.actor;
+                    if (!traceActor) {
+                        continue;
+                    }
+                    if (!hitActorOut) {
+                        hitActorOut = traceActor;
+                    }
+                    if (traceActor == level) {
+                        if (!bIgnoreLevel) {
+                            bSafe = false;
+                        }
+                        break;
+                    }
+                    if (isPawn(traceActor)) {
+                        if (traceActor != self) {
+                            if (deusex::pawnAllianceType(self, traceActor) == 0) {
+                                bSafe = false;
+                            }
+                            break;
+                        }
+                    }
+                    if (dxDecoClass && traceActor->isA(dxDecoClass)) {
+                        if (deusexdecoration::bExplosive(traceActor) || deusexdecoration::bInvincible(traceActor)) {
+                            bSafe = false;
+                            break;
+                        }
+                        if (deusexdecoration::HitPoints(traceActor) > 20 || deusexdecoration::minDamageThreshold(traceActor) > 4) {
+                            bSafe = false;
+                            break;
+                        }
+                    }
+                    if (dxMoverClass && traceActor->isA(dxMoverClass)) {
+                        if (!deusexmover::bBreakable(traceActor)) {
+                            bSafe = false;
+                            break;
+                        }
+                        if (deusexmover::doorStrength(traceActor) > 0.2f || deusexmover::minDamageThreshold(traceActor) > 8) {
+                            bSafe = false;
+                            break;
+                        }
+                        break;
+                    }
+                    if (engineClasses().inventory && traceActor->isA(engineClasses().inventory)) {
+                        bSafe = false;
+                        break;
+                    }
+                }
+            }
+
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = bSafe ? 1u : 0u;
+        }
+
+        // =========================================================================
+        // 12. DeusEx.ScriptedPawn.Attacking.Tick (script=390, props=6)
+        // =========================================================================
+        void aotScriptedPawnAttackingTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offDelta = fn->params[0]->offset;
+                layoutInit = true;
+            }
+            const float deltaSeconds = *reinterpret_cast<const float*>(locals + offDelta);
+
+            // global:Tick(DeltaSeconds) -> DeusEx.ScriptedPawn.Tick
+            static const Name nameTick("Tick");
+            if (UFunction* globalTick = vm::findFunction(self, nameTick, true)) {
+                vm::Call(self, globalTick).f(deltaSeconds).run();
+            }
+
+            float& crouchTimer = scriptedpawn::CrouchTimer(self);
+            if (crouchTimer > 0.0f) {
+                crouchTimer -= deltaSeconds;
+                if (crouchTimer < 0.0f) {
+                    crouchTimer = 0.0f;
+                }
+            }
+
+            scriptedpawn::EnemyTimer(self) += deltaSeconds;
+
+            static const Name nameUpdateVis("UpdateActorVisibility");
+            vm::Call(self, nameUpdateVis).obj(pawn::Enemy(self)).f(deltaSeconds).f(1.0f).b(false).run();
+
+            UObject* enemy = pawn::Enemy(self);
+            static const Name nameHasTimedOut("HasEnemyTimedOut");
+            if (enemy && callBool0(self, nameHasTimedOut)) {
+                const Vector lastLocation = actor::Location(enemy);
+                UObject* lastEnemy = enemy;
+                static const Name nameFindBest("FindBestEnemy");
+                vm::Call(self, nameFindBest).b(true).run();
+                if (!pawn::Enemy(self)) {
+                    static const Name nameSetSeek("SetSeekLocation");
+                    static const Name nameSeeking("Seeking");
+                    vm::Call(self, nameSetSeek).obj(lastEnemy).v(lastLocation).byte(3).b(true).run();
+                    vm::gotoState(self, nameSeeking);
+                }
+            } else if (scriptedpawn::bCanFire(self) && enemy) {
+                Rotator viewRot = vectorRotation(actor::Location(enemy) - actor::Location(self));
+                pawn::ViewRotation(self) = viewRot;
+                static const Name nameFireIfClear("FireIfClearShot");
+                if (scriptedpawn::bFacingTarget(self)) {
+                    vm::Call(self, nameFireIfClear).run();
+                } else if (!scriptedpawn::bMustFaceTarget(self)) {
+                    float yaw = static_cast<float>((viewRot.yaw - actor::Rotation(self).yaw) & 65535);
+                    if (yaw >= 32768.0f) {
+                        yaw -= 65536.0f;
+                    }
+                    yaw = (std::fabs(yaw) * 360.0f) / 32768.0f;
+                    if (yaw <= scriptedpawn::FireAngle(self)) {
+                        vm::Call(self, nameFireIfClear).run();
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // 13. DeusEx.ScriptedPawn.SwitchToBestWeapon (script=2343, props=29)
+        // =========================================================================
+        void aotScriptedPawnSwitchToBestWeapon(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offReturn = 0;
+            static UClass* dxWeaponClass = nullptr;
+            static UClass* robotClass = nullptr;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offReturn = fn->returnParm->offset;
+                dxWeaponClass = objects::findClass("DeusEx.DeusExWeapon");
+                robotClass = objects::findClass("DeusEx.Robot");
+                layoutInit = true;
+            }
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = 0u;
+
+            static const Name nameShouldDrop("ShouldDropWeapon");
+            if (callBool0(self, nameShouldDrop)) {
+                static const Name nameDrop("DropWeapon");
+                vm::Call(self, nameDrop).run();
+                return;
+            }
+
+            bool bBlockSpecial = false;
+            UObject* dxWeapon = dynCast(pawn::Weapon(self), dxWeaponClass);
+            if (dxWeapon && deusexweapon::AITimeLimit(dxWeapon) > 0.0f && scriptedpawn::SpecialTimer(self) <= 0.0f) {
+                bBlockSpecial = true;
+                scriptedpawn::FireTimer(self) = deusexweapon::AIFireDelay(dxWeapon);
+            }
+
+            UObject* bestWeapon = nullptr;
+            float bestScore = 0.0f;
+            int32_t fallbackLevel = 0;
+
+            bool bEnemySet = false;
+            float minEnemy = 0.0f;
+            float accEnemy = 0.0f;
+            float enemyRange = 400.0f;
+            float enemyRadius = 0.0f;
+            UObject* enemyPawn = nullptr;
+            UObject* enemyRobot = nullptr;
+            UObject* enemyPlayer = nullptr;
+
+            UObject* enemy = pawn::Enemy(self);
+            if (enemy) {
+                bEnemySet = true;
+                enemyRange = (actor::Location(enemy) - actor::Location(self)).size();
+                enemyRadius = actor::CollisionRadius(enemy);
+                UObject* enemyWep = dynCast(pawn::Weapon(enemy), dxWeaponClass);
+                if (enemyWep) {
+                    static const Name nameGetWepRanges("GetWeaponRanges");
+                    vm::Call c(enemyWep, nameGetWepRanges);
+                    c.f(minEnemy).f(accEnemy).f(0.0f).run();
+                    if (uint8_t* p0 = c.parameter(0)) minEnemy = *reinterpret_cast<float*>(p0);
+                    if (uint8_t* p1 = c.parameter(1)) accEnemy = *reinterpret_cast<float*>(p1);
+                }
+                enemyPawn = dynCast(enemy, engineClasses().scriptedPawn);
+                enemyRobot = dynCast(enemy, robotClass);
+                enemyPlayer = dynCast(enemy, engineClasses().deusExPlayer);
+            }
+
+            static const Name nameGetBestRange("GetWeaponBestRange");
+            static const Name nameWeaponDmgType("WeaponDamageType");
+            static const Name nExploded("exploded");
+            static const Name nStunned("Stunned");
+            static const Name nTearGas("TearGas");
+            static const Name nHalonGas("HalonGas");
+            static const Name nPoisonGas("PoisonGas");
+            static const Name nPoison("Poison");
+            static const Name nPoisonEffect("PoisonEffect");
+            static const Name nRadiation("Radiation");
+            static const Name nBurned("Burned");
+            static const Name nFlamed("Flamed");
+            static const Name nShot("shot");
+            static const Name nSabot("Sabot");
+            static const Name nEMP("EMP");
+            static const Name nNanoVirus("NanoVirus");
+
+            const float selfRadius = actor::CollisionRadius(self);
+            UObject* curSelfWeapon = pawn::Weapon(self);
+
+            int32_t loopCount = 0;
+            for (UObject* inv = actor::Inventory(self); inv; inv = actor::Inventory(inv)) {
+                if (++loopCount >= 9999) {
+                    break;
+                }
+                UObject* curWeapon = dynCast(inv, dxWeaponClass);
+                if (!curWeapon) {
+                    continue;
+                }
+
+                bool bValid = true;
+                if (weapon::ReloadCount(curWeapon) > 0) {
+                    UObject* ammo = weapon::AmmoType(curWeapon);
+                    if (!ammo || ammo::AmmoAmount(ammo) < 1) {
+                        bValid = false;
+                    }
+                }
+                if (bValid) {
+                    uint8_t env = deusexweapon::EnviroEffective(curWeapon);
+                    if (env == 1 || env == 3 || env == 5) {
+                        UObject* z = zoneOf(curWeapon);
+                        if (z && zoneinfo::bWaterZone(z)) {
+                            bValid = false;
+                        }
+                    }
+                }
+                if (!bValid) {
+                    continue;
+                }
+
+                float minRange = 0.0f;
+                float accRange = 0.0f;
+                {
+                    vm::Call c(self, nameGetBestRange);
+                    c.obj(curWeapon).f(minRange).f(accRange).run();
+                    if (uint8_t* p1 = c.parameter(1)) minRange = *reinterpret_cast<float*>(p1);
+                    if (uint8_t* p2 = c.parameter(2)) accRange = *reinterpret_cast<float*>(p2);
+                }
+
+                const float cutoffRange = minRange + selfRadius + enemyRadius;
+                float range = (accRange - minRange) * 0.5f;
+                const float centerRange = minRange + range;
+                if (range < 50.0f) {
+                    range = 50.0f;
+                }
+
+                float score = (enemyRange < centerRange)
+                    ? ((centerRange - enemyRange) / range)
+                    : ((enemyRange - centerRange) / range);
+
+                if (minRange >= minEnemy && accRange <= accEnemy) {
+                    score += 0.5f;
+                }
+                if (cutoffRange >= (enemyRange - selfRadius) && cutoffRange >= 256.0f) {
+                    score += 10000.0f;
+                }
+
+                int32_t curFallback = 3;
+                if (deusexweapon::bFallbackWeapon(curWeapon) && !scriptedpawn::bUseFallbackWeapons(self)) {
+                    curFallback = 2;
+                }
+                if (!bEnemySet && !deusexweapon::bUseAsDrawnWeapon(curWeapon)) {
+                    curFallback = 1;
+                }
+                if (deusexweapon::AIFireDelay(curWeapon) > 0.0f && scriptedpawn::FireTimer(self) > 0.0f) {
+                    curFallback = 0;
+                }
+                if (bBlockSpecial && deusexweapon::AITimeLimit(curWeapon) > 0.0f && scriptedpawn::SpecialTimer(self) <= 0.0f) {
+                    curFallback = 0;
+                }
+
+                Name dmgType;
+                {
+                    vm::Call c(curWeapon, nameWeaponDmgType);
+                    c.run();
+                    if (uint8_t* ret = c.returnValue()) dmgType = *reinterpret_cast<Name*>(ret);
+                }
+
+                if (dmgType == nExploded) {
+                    score -= 0.2f;
+                } else if (dmgType == nStunned) {
+                    if (enemyPawn) {
+                        if (scriptedpawn::bStunned(enemyPawn)) {
+                            score += 1000.0f;
+                        } else {
+                            score -= 1.5f;
+                        }
+                    }
+                    if (enemyPlayer) {
+                        score += 10.0f;
+                    }
+                } else if (dmgType == nTearGas) {
+                    if (enemyPawn) {
+                        if (scriptedpawn::bStunned(enemyPawn)) {
+                            bValid = false;
+                        } else {
+                            score -= 5.0f;
+                        }
+                    }
+                    if (enemyRobot) {
+                        bValid = false;
+                    }
+                } else if (dmgType == nHalonGas) {
+                    if (enemyPawn) {
+                        if (scriptedpawn::bStunned(enemyPawn) || pawn::bOnFire(enemyPawn)) {
+                            bValid = false;
+                        } else {
+                            score -= 3.0f;
+                        }
+                    }
+                    if (enemyRobot) {
+                        bValid = false;
+                    }
+                } else if (dmgType == nPoisonGas || dmgType == nPoison || dmgType == nPoisonEffect || dmgType == nRadiation) {
+                    if (enemyRobot) {
+                        bValid = false;
+                    }
+                } else if (dmgType == nBurned || dmgType == nFlamed || dmgType == nShot) {
+                    if (enemyRobot) {
+                        score += 0.5f;
+                    }
+                } else if (dmgType == nSabot) {
+                    if (enemyRobot) {
+                        score -= 0.5f;
+                    }
+                } else if (dmgType == nEMP || dmgType == nNanoVirus) {
+                    if (enemyRobot) {
+                        score -= 5.0f;
+                    } else if (enemyPlayer) {
+                        score += 5.0f;
+                    } else {
+                        bValid = false;
+                    }
+                }
+
+                if (curWeapon == curSelfWeapon && scriptedpawn::WeaponTimer(self) < 10.0f) {
+                    if (scriptedpawn::WeaponTimer(self) < 5.0f) {
+                        score = -10.0f;
+                    } else {
+                        score -= (10.0f - scriptedpawn::WeaponTimer(self)) / 5.0f;
+                    }
+                } else {
+                    score += fastRand01() * 0.1f - 0.05f;
+                    if (score < 0.0f) {
+                        score = 0.0f;
+                    }
+                }
+
+                if (!bValid) {
+                    continue;
+                }
+
+                bool bWinner = false;
+                if (!bestWeapon) {
+                    bWinner = true;
+                } else if (curFallback > fallbackLevel) {
+                    bWinner = true;
+                } else if (curFallback < fallbackLevel) {
+                    bWinner = false;
+                } else {
+                    bWinner = (bestScore > score);
+                }
+
+                if (bWinner) {
+                    bestScore = score;
+                    bestWeapon = curWeapon;
+                    fallbackLevel = curFallback;
+                }
+            }
+
+            if (curSelfWeapon != bestWeapon) {
+                scriptedpawn::WeaponTimer(self) = !bEnemySet ? 10.0f : 0.0f;
+                if (bestWeapon && deusexweapon::AITimeLimit(bestWeapon) > 0.0f) {
+                    scriptedpawn::SpecialTimer(self) = deusexweapon::AITimeLimit(bestWeapon);
+                }
+                scriptedpawn::ReloadTimer(self) = 0.0f;
+            }
+            static const Name nameSetWeapon("SetWeapon");
+            vm::Call(self, nameSetWeapon).obj(bestWeapon).run();
+        }
+
+        // =========================================================================
+        // 14. DeusEx.LaserEmitter.Tick (script=212, props=2)
+        // =========================================================================
+        struct LaserEmitterOffsets {
+            bool init = false;
+            size_t bIsOn = 0;
+            size_t bFrozen = 0;
+            size_t proxy = 0;
+            size_t HitActor = 0;
+        };
+
+        LaserEmitterOffsets& laserEmitterOffsets(UClass* cls)
+        {
+            static LaserEmitterOffsets off;
+            if (__builtin_expect(!off.init && cls, 0)) {
+                off.bIsOn = propOffsetOrZero(cls, "bIsOn");
+                off.bFrozen = propOffsetOrZero(cls, "bFrozen");
+                off.proxy = propOffsetOrZero(cls, "proxy");
+                off.HitActor = propOffsetOrZero(cls, "HitActor");
+                off.init = true;
+            }
+            return off;
+        }
+
+        void aotLaserEmitterTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static size_t offDelta = 0;
+            static bool layoutInit = false;
+            if (__builtin_expect(!layoutInit, 0)) {
+                offDelta = static_cast<UFunction*>(frame.node)->params[0]->offset;
+                layoutInit = true;
+            }
+            const float deltaTime = *reinterpret_cast<const float*>(locals + offDelta);
+            auto& off = laserEmitterOffsets(self->cls);
+
+            if (!*reinterpret_cast<uint32_t*>(self->data + off.bIsOn)) {
+                return;
+            }
+
+            uint32_t& bFrozen = *reinterpret_cast<uint32_t*>(self->data + off.bFrozen);
+            UObject* owner = actor::Owner(self);
+            if (owner && ((engineClasses().weapon && owner->isA(engineClasses().weapon))
+                || (engineClasses().scriptedPawn && owner->isA(engineClasses().scriptedPawn)))) {
+                bFrozen = 0;
+            } else {
+                UObject* proxy = *reinterpret_cast<UObject**>(self->data + off.proxy);
+                if (proxy) {
+                    if (actor::DistanceFromPlayer(proxy) < 960.0f) {
+                        bFrozen = 0;
+                    } else if (lastRendered(proxy) <= 2.0f) {
+                        bFrozen = 0;
+                    } else {
+                        bFrozen = 1;
+                    }
+                } else {
+                    bFrozen = 1;
+                }
+            }
+
+            if (bFrozen) {
+                return;
+            }
+
+            static const Name nameCalcTrace("CalcTrace");
+            vm::Call(self, nameCalcTrace).f(deltaTime).run();
+        }
+
+        // =========================================================================
+        // 15. DeusEx.LaserTrigger.Tick (script=631, props=4)
+        // =========================================================================
+        struct LaserTriggerOffsets {
+            bool init = false;
+            size_t emitter = 0;
+            size_t lastAlarmTime = 0;
+            size_t alarmTimeout = 0;
+            size_t bConfused = 0;
+            size_t bIsOn = 0;
+            size_t confusionTimer = 0;
+            size_t confusionDuration = 0;
+            size_t bNoAlarm = 0;
+            size_t LastHitActor = 0;
+            size_t TriggerType = 0;
+            size_t TriggerActor = 0;
+            size_t actorLocation = 0;
+            UClass* adaptiveArmorClass = nullptr;
+            size_t armorActive = 0;
+        };
+
+        void aotLaserTriggerTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static LaserTriggerOffsets off;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!off.init, 0)) {
+                offDelta = static_cast<UFunction*>(frame.node)->params[0]->offset;
+                UClass* cls = self->cls;
+                off.emitter = propOffsetOrZero(cls, "emitter");
+                off.lastAlarmTime = propOffsetOrZero(cls, "lastAlarmTime");
+                off.alarmTimeout = propOffsetOrZero(cls, "alarmTimeout");
+                off.bConfused = propOffsetOrZero(cls, "bConfused");
+                off.bIsOn = propOffsetOrZero(cls, "bIsOn");
+                off.confusionTimer = propOffsetOrZero(cls, "confusionTimer");
+                off.confusionDuration = propOffsetOrZero(cls, "confusionDuration");
+                off.bNoAlarm = propOffsetOrZero(cls, "bNoAlarm");
+                off.LastHitActor = propOffsetOrZero(cls, "LastHitActor");
+                off.TriggerType = propOffsetOrZero(cls, "TriggerType");
+                off.TriggerActor = propOffsetOrZero(cls, "TriggerActor");
+                off.actorLocation = propOffsetOrZero(cls, "actorLocation");
+                off.adaptiveArmorClass = objects::findClass("DeusEx.AdaptiveArmor");
+                off.armorActive = propOffsetOrZero(off.adaptiveArmorClass, "bActive");
+                off.init = true;
+            }
+
+            UObject* emitter = *reinterpret_cast<UObject**>(self->data + off.emitter);
+            if (!emitter) {
+                return;
+            }
+            const float deltaTime = *reinterpret_cast<const float*>(locals + offDelta);
+
+            const float lastAlarm = *reinterpret_cast<float*>(self->data + off.lastAlarmTime);
+            if (lastAlarm != 0.0f) {
+                UObject* level = actor::Level(self);
+                const float timeSec = level ? levelinfo::TimeSeconds(level) : 0.0f;
+                const int32_t timeout = *reinterpret_cast<int32_t*>(self->data + off.alarmTimeout);
+                if ((timeSec - lastAlarm) >= static_cast<float>(timeout)) {
+                    static const Name nameEndAlarm("EndAlarm");
+                    vm::Call(self, nameEndAlarm).run();
+                }
+            }
+
+            uint32_t& bConfused = *reinterpret_cast<uint32_t*>(self->data + off.bConfused);
+            if (bConfused && *reinterpret_cast<uint32_t*>(self->data + off.bIsOn)) {
+                float& confTimer = *reinterpret_cast<float*>(self->data + off.confusionTimer);
+                confTimer += deltaTime;
+                static const Name nameTurnOn("TurnOn");
+                static const Name nameTurnOff("TurnOff");
+                if (fastRand01() > 0.95f) {
+                    vm::Call(emitter, nameTurnOn).run();
+                } else {
+                    vm::Call(emitter, nameTurnOff).run();
+                }
+                if (confTimer > *reinterpret_cast<float*>(self->data + off.confusionDuration)) {
+                    bConfused = 0;
+                    confTimer = 0.0f;
+                    vm::Call(emitter, nameTurnOn).run();
+                }
+                return;
+            }
+
+            const Vector& loc = actor::Location(self);
+            const Rotator& rot = actor::Rotation(self);
+            const Vector& eloc = actor::Location(emitter);
+            const Rotator& erot = actor::Rotation(emitter);
+            if (World::current) {
+                if (eloc.x != loc.x || eloc.y != loc.y || eloc.z != loc.z) {
+                    world().farMoveActor(emitter, loc, false, false);
+                }
+                if (erot.pitch != rot.pitch || erot.yaw != rot.yaw || erot.roll != rot.roll) {
+                    CheckResult hit;
+                    world().moveActor(emitter, {}, rot, hit, false, false, false, false);
+                }
+            }
+
+            auto& emOff = laserEmitterOffsets(emitter->cls);
+            UObject* hitActor = *reinterpret_cast<UObject**>(emitter->data + emOff.HitActor);
+            UObject*& lastHitActor = *reinterpret_cast<UObject**>(self->data + off.LastHitActor);
+
+            if (!*reinterpret_cast<uint32_t*>(self->data + off.bNoAlarm)) {
+                if (hitActor && lastHitActor != hitActor) {
+                    static const Name nameIsRelevant("IsRelevant");
+                    const uint8_t trigType = self->data[off.TriggerType];
+                    bool relevant = callBoolObj(self, nameIsRelevant, hitActor)
+                        || (trigType == 0 && engineClasses().decoration && hitActor->isA(engineClasses().decoration));
+                    if (relevant) {
+                        bool bTrigger = true;
+                        if (engineClasses().deusExPlayer && hitActor->isA(engineClasses().deusExPlayer) && off.adaptiveArmorClass) {
+                            auto armors = engine::cachedActorsOfClass(off.adaptiveArmorClass);
+                            if (armors) {
+                                for (UObject* armor : *armors) {
+                                    if (armor && !armor->destroyed && actor::Owner(armor) == hitActor
+                                        && *reinterpret_cast<uint32_t*>(armor->data + off.armorActive)) {
+                                        bTrigger = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (bTrigger) {
+                            if (!actor::AmbientSound(self)) {
+                                *reinterpret_cast<UObject**>(self->data + off.TriggerActor) = hitActor;
+                                Vector aloc = actor::Location(hitActor);
+                                aloc.z -= (actor::CollisionHeight(hitActor) - 1.0f);
+                                *reinterpret_cast<Vector*>(self->data + off.actorLocation) = aloc;
+                                static const Name nameBeginAlarm("BeginAlarm");
+                                vm::Call(self, nameBeginAlarm).run();
+                            }
+                            static UObject* beepSound = nullptr;
+                            if (__builtin_expect(!beepSound, 0)) {
+                                beepSound = objects::loadObject("DeusExSounds.Generic.Beep2", nullptr);
+                            }
+                            if (beepSound) {
+                                static const Name namePlaySound("PlaySound");
+                                vm::Call(self, namePlaySound).obj(beepSound).skip().skip().skip().f(1280.0f).f(3.0f).run();
+                            }
+                        }
+                    }
+                }
+            }
+
+            lastHitActor = hitActor;
+        }
+    }
+
+    namespace deusex {
+        void registerDeusExAot()
+        {
+            // Phase 1
+            vm::registerAot("DeusEx.ScriptedPawn.CheckEnemyPresence", 897, 20, aotScriptedPawnCheckEnemyPresence);
+            vm::registerAot("DeusEx.ScriptedPawn.CheckCarcassPresence", 868, 16, aotScriptedPawnCheckCarcassPresence);
+            vm::registerAot("DeusEx.ScriptedPawn.CheckBeamPresence", 371, 5, aotScriptedPawnCheckBeamPresence);
+            vm::registerAot("DeusEx.ScriptedPawn.Tick", 560, 9, aotScriptedPawnTick);
+            vm::registerAot("DeusEx.DeusExPlayer.GetActiveConversation", 889, 7, aotDeusExPlayerGetActiveConversation);
+            vm::registerAot("DeusEx.DeusExDecoration.Tick", 380, 4, aotDeusExDecorationTick);
+            vm::registerAot("DeusEx.PawnGenerator.Tick", 267, 2, aotPawnGeneratorTick);
+            vm::registerAot("DeusEx.ParticleGenerator.Tick", 571, 2, aotParticleGeneratorTick);
+            // Phase 2
+            vm::registerAot("Engine.Actor.SetInitialState", 34, 0, aotActorSetInitialState);
+            vm::registerAot("DeusEx.DeusExWeapon.Tick", 2414, 8, aotDeusExWeaponTick);
+            vm::registerAot("DeusEx.ScriptedPawn.AISafeToShoot", 475, 13, aotScriptedPawnAISafeToShoot);
+            vm::registerAot("DeusEx.ScriptedPawn.Attacking.Tick", 390, 6, aotScriptedPawnAttackingTick);
+            vm::registerAot("DeusEx.ScriptedPawn.SwitchToBestWeapon", 2343, 29, aotScriptedPawnSwitchToBestWeapon);
+            vm::registerAot("DeusEx.LaserEmitter.Tick", 212, 2, aotLaserEmitterTick);
+            vm::registerAot("DeusEx.LaserTrigger.Tick", 631, 4, aotLaserTriggerTick);
+        }
+    }
+}

@@ -101,6 +101,7 @@ namespace dx::extension {
     void registerScaleNatives();
     void registerComputerNatives();
     void registerFlagNatives();
+    bool flagGetBool(UObject* flagBase, Name name);
     void registerConSysNatives();
     void registerTextParserNatives();
     void registerFactories();

@@ -144,6 +144,7 @@ namespace dx {
     };
 
     using NativeFunction = void (*)(UObject* self, Frame& stack, void* result);
+    using AotFunction = void (*)(UObject* self, uint8_t* locals, Frame& frame);
 
     class UStruct : public UField {
     public:
@@ -193,6 +194,8 @@ namespace dx {
         UProperty* returnParm = nullptr;
         NativeFunction native = nullptr;
         NativeFunction scriptOverride = nullptr;
+        AotFunction aot = nullptr;
+        bool aotChecked = false;
         std::vector<uint8_t> stub;
     };
 

@@ -179,7 +179,7 @@ namespace dx {
             return result;
         }
 
-        uint8_t pawnAllianceType(UObject* self, UObject* other)
+        uint8_t pawnAllianceTypeImpl(UObject* self, UObject* other)
         {
             UClass* scripted = engineClasses().scriptedPawn;
             if (other && scripted && other->isA(scripted)) {
@@ -201,14 +201,11 @@ namespace dx {
         {
             UObject* other = vm::get<UObject*>(stack);
             vm::finish(stack);
-            vm::ret<uint8_t>(result, pawnAllianceType(self, other));
+            vm::ret<uint8_t>(result, pawnAllianceTypeImpl(self, other));
         }
 
-        void nativeIsValidEnemy(UObject* self, Frame& stack, void* result)
+        bool isValidEnemyImpl(UObject* self, UObject* enemy, bool checkAlliance)
         {
-            UObject* enemy = vm::get<UObject*>(stack);
-            bool checkAlliance = vm::getBoolOpt(stack, true);
-            vm::finish(stack);
             bool valid = enemy && enemy != self && !enemy->destroyed && isPawn(enemy) && pawn::Health(enemy) > 0 && !actor::bDeleteMe(enemy);
             if (valid) {
                 static bool pawnFlagsInit = false;
@@ -234,15 +231,21 @@ namespace dx {
                 }
             }
             if (valid && checkAlliance) {
-                valid = pawnAllianceType(self, enemy) == 2;
+                valid = pawnAllianceTypeImpl(self, enemy) == 2;
             }
-            vm::retBool(result, valid);
+            return valid;
         }
 
-        void nativeAddCarcass(UObject* self, Frame& stack, void*)
+        void nativeIsValidEnemy(UObject* self, Frame& stack, void* result)
         {
-            Name carcass = vm::get<Name>(stack);
+            UObject* enemy = vm::get<UObject*>(stack);
+            bool checkAlliance = vm::getBoolOpt(stack, true);
             vm::finish(stack);
+            vm::retBool(result, isValidEnemyImpl(self, enemy, checkAlliance));
+        }
+
+        void addCarcassImpl(UObject* self, Name carcass)
+        {
             int32_t& count = scriptedpawn::NumCarcasses(self);
             for (int32_t i = 0; i < count; i++) {
                 if (scriptedpawn::Carcasses(self, i) == carcass) {
@@ -253,6 +256,13 @@ namespace dx {
                 scriptedpawn::Carcasses(self, count) = carcass;
                 count++;
             }
+        }
+
+        void nativeAddCarcass(UObject* self, Frame& stack, void*)
+        {
+            Name carcass = vm::get<Name>(stack);
+            vm::finish(stack);
+            addCarcassImpl(self, carcass);
         }
 
         void nativeHaveSeenCarcass(UObject* self, Frame& stack, void* result)
@@ -1429,11 +1439,26 @@ namespace dx {
             objects::flushLoads();
             linkConversations();
         }
+        bool isValidEnemy(UObject* self, UObject* enemy, bool checkAlliance)
+        {
+            return isValidEnemyImpl(self, enemy, checkAlliance);
+        }
+
+        uint8_t pawnAllianceType(UObject* self, UObject* other)
+        {
+            return pawnAllianceTypeImpl(self, other);
+        }
+
+        void addCarcass(UObject* self, Name carcass)
+        {
+            addCarcassImpl(self, carcass);
+        }
     }
 
     namespace engine {
         void registerDeusExNatives()
         {
+            deusex::registerDeusExAot();
             vm::registerNative(2100, nativeConBindEvents);
             vm::registerNative(2101, nativeConBindEvents);
             vm::registerNative(2102, nativeConBindEvents);

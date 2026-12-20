@@ -1382,6 +1382,61 @@ namespace dx {
             return unimplementedNative;
         }
 
+        struct AotEntry {
+            size_t scriptSize = 0;
+            size_t propCount = 0;
+            AotFunction fn = nullptr;
+        };
+
+        std::unordered_map<std::string, AotEntry>& aotRegistry()
+        {
+            static std::unordered_map<std::string, AotEntry> table;
+            return table;
+        }
+
+        void registerAot(std::string_view fullPath, size_t expectedScriptSize, size_t expectedPropCount, AotFunction function)
+        {
+            aotRegistry()[lowerKey(fullPath)] = { expectedScriptSize, expectedPropCount, function };
+        }
+
+        AotFunction bindAot(UFunction* function)
+        {
+            if (!function || function->script.empty()) {
+                return nullptr;
+            }
+            const auto& table = aotRegistry();
+            if (table.empty()) {
+                return nullptr;
+            }
+            auto it = table.find(lowerKey(function->pathName()));
+            if (it == table.end()) {
+                return nullptr;
+            }
+            if ((it->second.scriptSize != 0 && function->script.size() != it->second.scriptSize)
+                || (it->second.propCount != 0 && function->properties.size() != it->second.propCount)) {
+#ifdef __vita__
+                char buf[160];
+                int n = std::snprintf(buf, sizeof(buf), "[AOT] skip %s (script=%zu/%zu props=%zu/%zu)\n",
+                    function->pathName().c_str(), function->script.size(), it->second.scriptSize,
+                    function->properties.size(), it->second.propCount);
+                if (n > 0) {
+                    dxVitaLogAppend(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+                }
+#endif
+                return nullptr;
+            }
+#ifdef __vita__
+            {
+                char buf[128];
+                int n = std::snprintf(buf, sizeof(buf), "[AOT] bound %s\n", function->pathName().c_str());
+                if (n > 0) {
+                    dxVitaLogAppend(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+                }
+            }
+#endif
+            return it->second.fn;
+        }
+
         uint32_t assertionFailures()
         {
             return natives().assertionFailures;
@@ -1703,7 +1758,13 @@ namespace dx {
                     gVitaVmChildUs[registry.depth] = 0;
                 }
 #endif
-                if (function->scriptOverride) {
+                if (__builtin_expect(!function->aotChecked, 0)) {
+                    function->aot = bindAot(function);
+                    function->aotChecked = true;
+                }
+                if (function->aot) {
+                    function->aot(context, localsPtr, frame);
+                } else if (function->scriptOverride) {
                     frame.code = function->stub.data();
                     callNative(frame, context, function, function->scriptOverride, function->returnParm ? localsPtr + function->returnParm->offset : nullptr);
                 } else {
@@ -2283,7 +2344,13 @@ namespace dx {
             }
 #endif
             try {
-                if (function->scriptOverride) {
+                if (__builtin_expect(!function->aotChecked, 0)) {
+                    function->aot = bindAot(function);
+                    function->aotChecked = true;
+                }
+                if (function->aot) {
+                    function->aot(object, bufPtr, frame);
+                } else if (function->scriptOverride) {
                     frame.code = function->stub.data();
                     callNative(frame, object, function, function->scriptOverride, returnValue());
                 } else {
