@@ -337,6 +337,7 @@ namespace dx {
 
         struct BrushDrawCache {
             bool valid = false;
+            bool wasDynamicMover = false;
             Vector location;
             Rotator rotation;
             Vector scale;

@@ -1246,7 +1246,7 @@ namespace dx {
             return spans.rectVisible(static_cast<int32_t>(std::floor(left)) - 1, static_cast<int32_t>(std::floor(top)) - 1, static_cast<int32_t>(std::ceil(right)) + 1, static_cast<int32_t>(std::ceil(bottom)) + 1);
         };
 #ifdef __vita__
-        bool mirrorsActive = false;
+        bool mirrorsActive = (view.recursion < 1);
 #else
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
 #endif
@@ -1718,6 +1718,30 @@ namespace dx {
                         } else {
                             const Vector& zoneLight = sideAmbient;
                             Vector ambient = Vector { std::floor(zoneLight.x * 64.0f), std::floor(zoneLight.y * 64.0f), std::floor(zoneLight.z * 64.0f) } * (2.0f / 127.5f);
+                            if (ambient.x < 0.02f && ambient.y < 0.02f && ambient.z < 0.02f && node.leaf[1] >= 0 && static_cast<size_t>(node.leaf[1]) < model->leaves.size()) {
+                                int32_t perm = model->leaves[static_cast<size_t>(node.leaf[1])].permeating;
+                                if (perm >= 0) {
+                                    Vector bounce {};
+                                    for (size_t slot = static_cast<size_t>(perm); slot < model->lights.size() && model->lights[slot]; slot++) {
+                                        UObject* light = model->lights[slot];
+                                        if (!lightOnSurfaces(light) || !lightBakedOnSurfaces(light)) {
+                                            continue;
+                                        }
+                                        PreparedLight pl = prepareLight(light, actor::Location(light));
+                                        float d2 = (pl.location - point).sizeSquared();
+                                        if (pl.radiusSquared <= 0.0f || d2 >= pl.radiusSquared) {
+                                            continue;
+                                        }
+                                        float falloff = lightDistanceFalloff(d2 / pl.radiusSquared);
+                                        if (falloff > 0.0f) {
+                                            bounce += lightColor(light, 0.0f) * (falloff * 0.28f);
+                                        }
+                                    }
+                                    ambient.x = std::min(ambient.x + bounce.x, 0.45f);
+                                    ambient.y = std::min(ambient.y + bounce.y, 0.45f);
+                                    ambient.z = std::min(ambient.z + bounce.z, 0.45f);
+                                }
+                            }
                             vertex.r = std::min(ambient.x, 1.0f);
                             vertex.g = std::min(ambient.y, 1.0f);
                             vertex.b = std::min(ambient.z, 1.0f);
@@ -1999,7 +2023,7 @@ namespace dx {
                 }
                 objects::ensureLoaded(brushObj);
                 UModel* brush = cast<UModel>(brushObj);
-                if (!brush || !brush->polys) {
+                if (!brush || !brush->polys || brush->lightMaps.empty()) {
                     continue;
                 }
                 drawMoverSurfaces(a, brush);
@@ -2087,7 +2111,7 @@ namespace dx {
         }
         bool skyActive = levelData.hasBackdrop;
 #ifdef __vita__
-        bool mirrorsActive = false;
+        bool mirrorsActive = (view.recursion < 1);
 #else
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
 #endif
@@ -2529,7 +2553,7 @@ namespace dx {
 #endif
         for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
 #ifdef __vita__
-            if (mirrorsDrawn >= 2) {
+            if (mirrorsDrawn >= 8) {
                 break;
             }
 #endif
@@ -2568,26 +2592,27 @@ namespace dx {
 #ifdef DX_VITA_GXM
             // GXM precompiled shaders do not implement user clip planes, so encode the mirror plane
             // directly into the projection matrix via Lengyel's oblique near-plane clipping.
+            // Plane C in view space satisfies C * V > 0 on the visible side (normal * P - distance > 0),
+            // so C * Q > 0 at the far frustum corner Q and scale = 2 / (C * Q) > 0 at all view angles.
             {
                 float cw = normal.dot(child.location) - distance;
                 if (cw < -0.5f) {
-                    float lx = -axes.yAxis.dot(normal);
-                    float ly = -axes.zAxis.dot(normal);
-                    float lz = axes.xAxis.dot(normal);
-                    float lw = -cw;
+                    float cx = axes.yAxis.dot(normal);
+                    float cy = axes.zAxis.dot(normal);
+                    float cz = -axes.xAxis.dot(normal);
                     Mat4 proj = projectionMatrix(view.fov, viewAspect, sceneNearPlane, sceneFarPlane);
                     auto sgn = [](float v) { return v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f); };
-                    float qx = sgn(lx) / proj[0];
-                    float qy = sgn(ly) / proj[5];
+                    float qx = sgn(cx) / proj[0];
+                    float qy = sgn(cy) / proj[5];
                     float qz = -1.0f;
                     float qw = (1.0f + proj[10]) / proj[14];
-                    float dotLq = lx * qx + ly * qy + lz * qz + lw * qw;
-                    if (std::abs(dotLq) > 1e-4f) {
-                        float scale = 2.0f / dotLq;
-                        proj[2] = lx * scale - proj[3];
-                        proj[6] = ly * scale - proj[7];
-                        proj[10] = lz * scale - proj[11];
-                        proj[14] = lw * scale - proj[15];
+                    float dotCq = cx * qx + cy * qy + cz * qz + cw * qw;
+                    if (dotCq > 1e-4f) {
+                        float scale = 2.0f / dotCq;
+                        proj[2] = cx * scale - proj[3];
+                        proj[6] = cy * scale - proj[7];
+                        proj[10] = cz * scale - proj[11];
+                        proj[14] = cw * scale - proj[15];
                         child.viewProj = mat4Multiply(proj, viewMatrix(child.location, axes));
                     }
                 }
@@ -3251,8 +3276,55 @@ namespace dx {
             actorLightPrepared.push_back(prepared);
             actorLightColors.push_back(color * factor);
         }
-        // When actorLeaf >= 0 and actorLights is empty, the actor is genuinely in darkness
-        // (occluded from all lights or outside light radii). Do not invent through-wall fallback lights.
+        // If direct center-to-light LOS was blocked (e.g. a mesh sitting under a solid BSP table/desk/shelf
+        // in a brightly lit room), probe 4 open-air horizontal offsets around the actor. Both actor->offset
+        // and offset->light must be BSP-clear so light NEVER leaks through solid walls into dark corners.
+        if (actorLights.empty() && world && !lightConsider.empty()) {
+            float probeOff = std::clamp(actor::CollisionRadius(actor) + 24.0f, 36.0f, 64.0f);
+            const Vector offsets[4] = {
+                { probeOff, 0.0f, 0.0f },
+                { -probeOff, 0.0f, 0.0f },
+                { 0.0f, probeOff, 0.0f },
+                { 0.0f, -probeOff, 0.0f },
+            };
+            Vector validCorners[4];
+            int cornerCount = 0;
+            CheckResult hit;
+            for (int d = 0; d < 4; d++) {
+                Vector c = actorLocation + offsets[d];
+                if (!world->bspLineCheck(hit, actorLocation, c, {})) {
+                    validCorners[cornerCount++] = c;
+                }
+            }
+            if (cornerCount > 0) {
+                int tested = 0;
+                for (UObject* light : lightConsider) {
+                    if (actorLights.size() >= 2 || tested >= 4) {
+                        break;
+                    }
+                    if (!light || light == actor || actor::LightType(light) == 0 || actor::LightBrightness(light) == 0) {
+                        continue;
+                    }
+                    tested++;
+                    Vector lightLoc = actor::Location(light);
+                    bool cornerSeesLight = false;
+                    for (int c = 0; c < cornerCount; c++) {
+                        if (!world->bspLineCheck(hit, validCorners[c], lightLoc, {})) {
+                            cornerSeesLight = true;
+                            break;
+                        }
+                    }
+                    if (cornerSeesLight) {
+                        auto found = lightIndex.find(light);
+                        PreparedLight prepared = found != lightIndex.end() ? lightPrepared[found->second] : prepareLight(light, lightLoc);
+                        Vector color = found != lightIndex.end() ? lightColors[found->second] : lightColor(light, static_cast<float>(time));
+                        actorLights.push_back(light);
+                        actorLightPrepared.push_back(prepared);
+                        actorLightColors.push_back(color * 0.60f);
+                    }
+                }
+            }
+        }
     }
 
     void SceneRenderer::collectLights(const std::vector<UObject*>& actors)
@@ -3931,7 +4003,11 @@ namespace dx {
         bool skipFogBailout = (actor::bUnlit(actor) != 0)
             || (actor::Style(actor) == STY_Translucent)
             || (actor::Style(actor) == STY_Modulated)
-            || (mesh->frameVerts <= 64);
+            || (mesh->frameVerts <= 64)
+#ifdef __vita__
+            || (actor::AnimRate(animSource) == 0.0f && !actor->isA(namePawn))
+#endif
+            ;
         if ((!skipFogBailout && view.fog && !volumetrics.empty())
             || (renderMode != RenderMode::Textured && renderMode != RenderMode::Unlit && renderMode != RenderMode::LightingOnly)) {
             return false;
@@ -4011,7 +4087,15 @@ namespace dx {
         // and light selection for stationary/static meshes (90%+ hit rate at Castle Clinton & Battery Park).
         UObject* playerActorEarly = World::current ? World::current->player() : nullptr;
         bool isPlayerEarly = (lightActor == playerActorEarly);
-        UTexture* matrixEarly = matrixTexture(playerActorEarly);
+        static uint64_t cachedMatrixFrame = 0;
+        static UObject* cachedMatrixPlayer = nullptr;
+        static UTexture* cachedMatrixTex = nullptr;
+        if (cachedMatrixFrame != sceneFrame || cachedMatrixPlayer != playerActorEarly) {
+            cachedMatrixFrame = sceneFrame;
+            cachedMatrixPlayer = playerActorEarly;
+            cachedMatrixTex = matrixTexture(playerActorEarly);
+        }
+        UTexture* matrixEarly = cachedMatrixTex;
         MeshDrawCache* fastCachePtr = nullptr;
         int32_t fastQFrame = 0;
         if (canCacheStatic && !isPlayerEarly && !matrixEarly && dx::gxm::inOffscreenScene()) {
@@ -4027,7 +4111,7 @@ namespace dx {
                 bool nearDynEarly = nearDynamicLight(lightPosEarly);
                 bool isStationary = (actor::bStatic(actor) != 0) || (actor::Physics(actor) == 0);
                 uint64_t maxFastAge = nearDynEarly
-                    ? (6u + (static_cast<uint64_t>(actor->handle) & 3u))
+                    ? (isStationary ? (30u + (static_cast<uint64_t>(actor->handle) & 7u)) : (6u + (static_cast<uint64_t>(actor->handle) & 3u)))
                     : (isStationary ? 90u : 24u);
                 if ((sceneFrame - fc.gpuFastFrame < maxFastAge)
                     && (unlitActorEarly || (lightPosEarly - fc.lightLoc).sizeSquared() < 48.0f * 48.0f)) {
@@ -4035,9 +4119,17 @@ namespace dx {
                     if (!unlitActorEarly && renderMode != RenderMode::Unlit) {
                         for (size_t li = 0; li < fc.lights.actors.size(); li++) {
                             UObject* l = fc.lights.actors[li];
-                            if (!l || l->destroyed || actor::LightType(l) == 0 || actor::LightBrightness(l) == 0) {
-                                lightsValid = false;
-                                break;
+                            bool expired = !l || l->destroyed || actor::LightType(l) == 0 || actor::LightBrightness(l) == 0;
+                            if (expired) {
+                                if (li < 4) {
+                                    fc.gpuFastUniforms.lightPos[li * 4 + 3] = 0.0f;
+                                    fc.gpuFastUniforms.lightColor[li * 4 + 0] = 0.0f;
+                                    fc.gpuFastUniforms.lightColor[li * 4 + 1] = 0.0f;
+                                    fc.gpuFastUniforms.lightColor[li * 4 + 2] = 0.0f;
+                                    fc.gpuFastUniforms.lightColor[li * 4 + 3] = 0.0f;
+                                }
+                                fc.lights.actors[li] = nullptr;
+                                continue;
                             }
                             if (!actor::bStatic(l) || actor::bDynamicLight(l)) {
                                 auto lit = lightIndex.find(l);
@@ -4059,8 +4151,14 @@ namespace dx {
                                         fc.gpuFastUniforms.lightSpot[li * 4 + 3] = p.outer;
                                     }
                                 } else {
-                                    lightsValid = false;
-                                    break;
+                                    if (li < 4) {
+                                        fc.gpuFastUniforms.lightPos[li * 4 + 3] = 0.0f;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 0] = 0.0f;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 1] = 0.0f;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 2] = 0.0f;
+                                        fc.gpuFastUniforms.lightColor[li * 4 + 3] = 0.0f;
+                                    }
+                                    fc.lights.actors[li] = nullptr;
                                 }
                             }
                         }
@@ -4209,18 +4307,21 @@ namespace dx {
             std::vector<Vector>& normals = scratchNormals;
             mesh->animatedPose(animState, poseCaches[{ animSource, mesh }], pose, mesh->frameVerts);
             const std::vector<MeshTriangle>& tris = meshTriangles(mesh);
-            normals.assign(pose.size(), Vector {});
-            for (const MeshTriangle& tri : tris) {
-                if (static_cast<size_t>(tri.vertex[0]) >= pose.size() || static_cast<size_t>(tri.vertex[1]) >= pose.size() || static_cast<size_t>(tri.vertex[2]) >= pose.size()) {
-                    continue;
+            bool needDynNormals = !unlitActorEarly;
+            if (needDynNormals) {
+                normals.assign(pose.size(), Vector {});
+                for (const MeshTriangle& tri : tris) {
+                    if (static_cast<size_t>(tri.vertex[0]) >= pose.size() || static_cast<size_t>(tri.vertex[1]) >= pose.size() || static_cast<size_t>(tri.vertex[2]) >= pose.size()) {
+                        continue;
+                    }
+                    const Vector& a = pose[static_cast<size_t>(tri.vertex[0])];
+                    const Vector& b = pose[static_cast<size_t>(tri.vertex[1])];
+                    const Vector& c = pose[static_cast<size_t>(tri.vertex[2])];
+                    Vector n = (b - a).cross(c - a);
+                    normals[static_cast<size_t>(tri.vertex[0])] += n;
+                    normals[static_cast<size_t>(tri.vertex[1])] += n;
+                    normals[static_cast<size_t>(tri.vertex[2])] += n;
                 }
-                const Vector& a = pose[static_cast<size_t>(tri.vertex[0])];
-                const Vector& b = pose[static_cast<size_t>(tri.vertex[1])];
-                const Vector& c = pose[static_cast<size_t>(tri.vertex[2])];
-                Vector n = (b - a).cross(c - a);
-                normals[static_cast<size_t>(tri.vertex[0])] += n;
-                normals[static_cast<size_t>(tri.vertex[1])] += n;
-                normals[static_cast<size_t>(tri.vertex[2])] += n;
             }
             static std::vector<GroupBuild> dynBuilds;
             for (GroupBuild& gb : dynBuilds) {
@@ -4257,9 +4358,9 @@ namespace dx {
                     v.x = pose[vi].x;
                     v.y = pose[vi].y;
                     v.z = pose[vi].z;
-                    v.nx = normals[vi].x;
-                    v.ny = normals[vi].y;
-                    v.nz = normals[vi].z;
+                    v.nx = needDynNormals ? normals[vi].x : 0.0f;
+                    v.ny = needDynNormals ? normals[vi].y : 0.0f;
+                    v.nz = needDynNormals ? normals[vi].z : 1.0f;
                     v.u = tri.u[i] / 256.0f;
                     v.v = tri.v[i] / 256.0f;
                     dst->verts.push_back(v);
@@ -5512,9 +5613,15 @@ namespace dx {
         transform.scale = scaleOf(brush::MainScale(actor));
         transform.prePivot = actor::PrePivot(actor);
         Rotator actorRotation = actor::Rotation(actor);
+        bool moverMovedFromBase = actor->isA(nameMover) && (
+            mover::KeyNum(actor) != 0
+            || (transform.location - mover::BasePos(actor)).sizeSquared() > 16.0f
+            || actorRotation.pitch != mover::BaseRot(actor).pitch
+            || actorRotation.yaw != mover::BaseRot(actor).yaw
+            || actorRotation.roll != mover::BaseRot(actor).roll);
         UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
         bool moved = cache.textureOverride != matrix || !cache.valid || cache.brush != brush || !sameVector(cache.location, transform.location) || cache.rotation.pitch != actorRotation.pitch || cache.rotation.yaw != actorRotation.yaw || cache.rotation.roll != actorRotation.roll || !sameVector(cache.scale, transform.scale) || !sameVector(cache.prePivot, transform.prePivot);
-        bool dynamicMover = actor->isA(nameMover) && mover::bDynamicLightMover(actor);
+        bool dynamicMover = (actor->isA(nameMover) && mover::bDynamicLightMover(actor)) || moverMovedFromBase;
         const std::vector<Poly>& polys = brush->polys->polys;
         if (!cache.atlas) {
             cache.atlas = std::make_shared<LightmapAtlas>(*device, 256);
@@ -5534,19 +5641,57 @@ namespace dx {
                 surfAmbient[i] = zoneAmbient(zoneActor(pointZone(center + transform.direction(polys[i].normal) * 2.0f)));
             }
         }
-        if (!cache.atlas->built() || (dynamicMover && moved)) {
+        if (!cache.atlas->built() || (dynamicMover && moved) || (dynamicMover != cache.wasDynamicMover)) {
+            cache.wasDynamicMover = dynamicMover;
             if (dynamicMover) {
                 std::vector<UObject*> moverLights;
                 UModel* model = levelData.model;
-                int32_t leaf = *reinterpret_cast<int32_t*>(actor::Region(actor) + sizeof(UObject*));
-                if (leaf < 0) {
-                    leaf = pointLeaf(transform.location);
-                }
-                if (model && leaf >= 0 && static_cast<size_t>(leaf) < model->leaves.size() && model->leaves[static_cast<size_t>(leaf)].permeating >= 0) {
-                    for (size_t i = static_cast<size_t>(model->leaves[static_cast<size_t>(leaf)].permeating); i < model->lights.size() && model->lights[i]; i++) {
-                        UObject* light = model->lights[i];
-                        if (light->data && (actor::bSpecialLit(light) != 0) == (actor::bSpecialLit(actor) != 0)) {
-                            moverLights.push_back(light);
+                if (model && !model->leaves.empty()) {
+                    int32_t leaves[8];
+                    int leafCount = 0;
+                    auto addLeaf = [&](int32_t lf) {
+                        if (lf < 0 || static_cast<size_t>(lf) >= model->leaves.size()) {
+                            return;
+                        }
+                        for (int k = 0; k < leafCount; k++) {
+                            if (leaves[k] == lf) {
+                                return;
+                            }
+                        }
+                        if (leafCount < 8) {
+                            leaves[leafCount++] = lf;
+                        }
+                    };
+                    int32_t baseLeaf = *reinterpret_cast<int32_t*>(actor::Region(actor) + sizeof(UObject*));
+                    if (baseLeaf < 0) {
+                        baseLeaf = pointLeaf(transform.location);
+                    }
+                    addLeaf(baseLeaf);
+                    // Also sample leaves on both sides of the mover's faces so doors/hatches
+                    // spanning two rooms/zones receive lights on their inner side as well.
+                    for (size_t i = 0; i < polys.size() && leafCount < 8; i++) {
+                        if (polys[i].vertices.empty()) {
+                            continue;
+                        }
+                        Vector center;
+                        for (const Vector& point : polys[i].vertices) {
+                            center += point;
+                        }
+                        center = transform.point(center / static_cast<float>(polys[i].vertices.size()));
+                        addLeaf(pointLeaf(center + transform.direction(polys[i].normal) * 8.0f));
+                    }
+                    bool wantSpecial = actor::bSpecialLit(actor) != 0;
+                    for (int k = 0; k < leafCount; k++) {
+                        int32_t perm = model->leaves[static_cast<size_t>(leaves[k])].permeating;
+                        if (perm < 0) {
+                            continue;
+                        }
+                        for (size_t i = static_cast<size_t>(perm); i < model->lights.size() && model->lights[i]; i++) {
+                            UObject* light = model->lights[i];
+                            if (light->data && (actor::bSpecialLit(light) != 0) == wantSpecial
+                                && std::find(moverLights.begin(), moverLights.end(), light) == moverLights.end()) {
+                                moverLights.push_back(light);
+                            }
                         }
                     }
                 }
@@ -6561,6 +6706,12 @@ namespace dx {
                     }
                     cache.gpuLocal = true;
                     cache.gpuUniforms = job.gpuUniforms;
+                    cache.sequence = job.animState.sequence;
+                    cache.frame = job.animState.frame;
+                    for (int slot = 0; slot < 4; slot++) {
+                        cache.blendSequences[slot] = job.animState.blendSequences[slot];
+                        cache.blendFrames[slot] = job.animState.blendFrames[slot];
+                    }
                     cache.cacheable = job.cacheable;
                     cache.cachedFrame = job.sceneFrame;
                     return;
@@ -7050,7 +7201,13 @@ namespace dx {
                 UObject* weap = (lodMesh && !lodMesh->specialFaces.empty() && actor->isA(namePawn)) ? pawn::Weapon(actor) : nullptr;
                 bool needWorld = weap && weap->data && !weap->destroyed;
                 bool staticPose = (actor::AnimRate(animSource) == 0.0f || mesh->frameVerts <= 64);
-                if (staticPose && !needWorld && !hasBlends && (!view.fog || volumetrics.empty())) {
+                bool skipFog = (!view.fog || volumetrics.empty())
+                    || (actor::bUnlit(actor) != 0)
+                    || (actor::Style(actor) == STY_Translucent)
+                    || (actor::Style(actor) == STY_Modulated)
+                    || (mesh->frameVerts <= 64)
+                    || (actor::AnimRate(animSource) == 0.0f && !actor->isA(namePawn));
+                if (staticPose && !needWorld && !hasBlends && skipFog) {
                     continue;
                 }
             }
@@ -7272,6 +7429,12 @@ namespace dx {
                     if (hasAnyStaticVao && !hasAnyDynamic && !hasEmptyGroup) {
                         cache.transform = transform;
                         cache.gpuUniforms = u;
+                        cache.sequence = animState.sequence;
+                        cache.frame = animState.frame;
+                        for (int slot = 0; slot < 4; slot++) {
+                            cache.blendSequences[slot] = animState.blendSequences[slot];
+                            cache.blendFrames[slot] = animState.blendFrames[slot];
+                        }
                         cache.actorFlags = actorFlags;
                         cache.unlitActor = unlitActor;
                         cache.scaleGlow = scaleGlow;
@@ -7695,38 +7858,12 @@ namespace dx {
             cullActorsVita(actors, view, viewActor);
         }
         auto ta1 = profActors ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-        bool deferPreposeJoin = false;
         if (profActors && !view.isPortal) {
             if (preculled) {
-                deferPreposeJoin = true;
+                finishPreposeActorsVita();
             } else {
                 vitaProf.actorDrawn += static_cast<int>(candidates.size());
                 preposeActorsVita(candidates, view);
-            }
-        }
-        if (!scratchIterActors.empty() && iteratorHook) {
-            static const Name nameLaserEmitter("LaserEmitter");
-            for (UObject* actor : scratchIterActors) {
-                if (!actor || actor->destroyed || !actor->data) {
-                    continue;
-                }
-                bool isLaser = actor->isA(nameLaserEmitter);
-                Vector ownerLoc = actor::Location(actor);
-                float ownerDistSq = (ownerLoc - view.location).sizeSquared();
-                bool closeFx = ownerDistSq < 400.0f * 400.0f;
-                setActorOrder(actor, view);
-                iteratorHook(actor, [&](UObject* item) {
-                    if (!closeFx && !isLaser) {
-                        if (!inFrustum(view, actor::Location(item), actorRadius(item))) {
-                            return;
-                        }
-                    }
-                    if (levelData.levelInfo) {
-                        actor::LastRenderTime(item) = levelinfo::TimeSeconds(levelData.levelInfo);
-                    }
-                    currentDistance = (actor::Location(item) - view.location).sizeSquared();
-                    drawActor(item, view);
-                });
             }
         }
 #else
@@ -7793,17 +7930,11 @@ namespace dx {
         std::vector<UObject*>& decals = scratchDecals;
         decals.clear();
 #ifdef __vita__
-        static std::vector<UObject*> deferredPreposed;
-        deferredPreposed.clear();
         for (UObject* actor : candidates) {
             if (actor->isA(nameDecal)) {
                 if (!view.isPortal && view.recursion == 0) {
                     decals.push_back(actor);
                 }
-                continue;
-            }
-            if (deferPreposeJoin && actor::DrawType(actor) == DT_Mesh && (actor->isA(namePawn) || actor::AnimRate(actor) != 0.0f)) {
-                deferredPreposed.push_back(actor);
                 continue;
             }
             if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
@@ -7812,14 +7943,29 @@ namespace dx {
             setActorOrder(actor, view);
             drawActor(actor, view);
         }
-        if (deferPreposeJoin) {
-            finishPreposeActorsVita();
-            for (UObject* actor : deferredPreposed) {
-                if (levelData.levelInfo && !(occlude && occlusionUnconfirmed.count(actor))) {
-                    actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
+        if (!scratchIterActors.empty() && iteratorHook) {
+            static const Name nameLaserEmitter("LaserEmitter");
+            for (UObject* actor : scratchIterActors) {
+                if (!actor || actor->destroyed || !actor->data) {
+                    continue;
                 }
+                bool isLaser = actor->isA(nameLaserEmitter);
+                Vector ownerLoc = actor::Location(actor);
+                float ownerDistSq = (ownerLoc - view.location).sizeSquared();
+                bool closeFx = ownerDistSq < 400.0f * 400.0f;
                 setActorOrder(actor, view);
-                drawActor(actor, view);
+                iteratorHook(actor, [&](UObject* item) {
+                    if (!closeFx && !isLaser) {
+                        if (!inFrustum(view, actor::Location(item), actorRadius(item))) {
+                            return;
+                        }
+                    }
+                    if (levelData.levelInfo) {
+                        actor::LastRenderTime(item) = levelinfo::TimeSeconds(levelData.levelInfo);
+                    }
+                    currentDistance = (actor::Location(item) - view.location).sizeSquared();
+                    drawActor(item, view);
+                });
             }
         }
 #else
@@ -8618,6 +8764,11 @@ namespace dx {
         }
         if (fullFrame) {
             vitaProf.skyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSky0).count();
+            if ((!levelData.mirrors.empty() || !moverMirrors.empty()) && !wireframe) {
+                drawMirrors(view, actors);
+                device->setDepthWrite(true);
+                device->clear(false, true, 1.0f);
+            }
             collectVolumetrics(view);
         }
 #else

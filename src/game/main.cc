@@ -2501,7 +2501,7 @@ namespace {
                             || (curInHand != hudLastInHand)
                             || (curFrob != hudLastFrob)
                             || (vitaPrevButtons != hudLastButtons);
-                        int maxSkip = (vitaLastWorkMs > 30.0) ? 3 : ((vitaLastWorkMs > 24.0) ? 2 : 1);
+                        int maxSkip = (vitaLastWorkMs > 40.0) ? 4 : ((vitaLastWorkMs > 30.0) ? 3 : ((vitaLastWorkMs > 24.0) ? 2 : 1));
 
                         bool hasSnap = renderer->canvas().hasHudSnapshot();
                         if (!interactiveUi && !stateChanged && hudSkipAge < maxSkip && hasSnap) {
@@ -2513,15 +2513,17 @@ namespace {
                             if (interactiveUi) hudMissUi++;
                             else if (stateChanged) hudMissSt++;
                             else if (!hasSnap) hudMissSn++;
+                            static const dx::Name namePostRenderFlash("PostRenderFlash");
+                            static const dx::Name namePostRender("PostRender");
                             if (!interactiveUi) {
                                 renderer->canvas().beginHudRecord();
-                                dx::vm::Call(player, dx::Name("PostRenderFlash")).obj(canvasActor).run();
-                                dx::vm::Call(player, dx::Name("PostRender")).obj(canvasActor).run();
+                                dx::vm::Call(player, namePostRenderFlash).obj(canvasActor).run();
+                                dx::vm::Call(player, namePostRender).obj(canvasActor).run();
                                 renderer->canvas().endHudRecord();
                             } else {
                                 renderer->canvas().clearHudSnapshot();
-                                dx::vm::Call(player, dx::Name("PostRenderFlash")).obj(canvasActor).run();
-                                dx::vm::Call(player, dx::Name("PostRender")).obj(canvasActor).run();
+                                dx::vm::Call(player, namePostRenderFlash).obj(canvasActor).run();
+                                dx::vm::Call(player, namePostRender).obj(canvasActor).run();
                             }
                             hudLastHealth = curHealth;
                             hudLastEnergy = static_cast<float>(curEnergy);
@@ -3036,12 +3038,12 @@ namespace {
 int main(int argc, char** argv)
 {
 #ifdef __vita__
-    scePowerSetArmClockFrequency(333);
+    scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(166);
     scePowerSetGpuClockFrequency(166);
     scePowerSetGpuXbarClockFrequency(111);
     vitaLogReset();
-    vitaLog("OpenDE PS Vita Prototype starting (stock 333MHz CPU, 166MHz GPU, 640x368 3D, 30fps cap)...\n");
+    vitaLog("OpenDE PS Vita starting (444MHz CPU, 166MHz GPU, 960x544 native 3D, 30fps cap)...\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
@@ -3064,7 +3066,7 @@ int main(int argc, char** argv)
         sceKernelExitProcess(1);
         return 1;
     }
-    vitaLog("[GXM] native sceGxm initialized (960x544 display, 640x368 3D RT)\n");
+    vitaLog("[GXM] native sceGxm initialized (960x544 display, 960x544 native 3D RT)\n");
 #else
     vglUseTripleBuffering(GL_TRUE);
     vglWaitVblankStart(GL_FALSE);

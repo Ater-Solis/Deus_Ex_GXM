@@ -16,6 +16,7 @@
 #include <random>
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
+extern "C" void dxVitaLogAppend(const char* text, size_t len);
 #endif
 
 namespace dx {
@@ -557,7 +558,8 @@ namespace dx {
                 moveBack(self, start);
                 return -1;
             }
-            if ((actor::Location(self) - start).sizeSquared() < threshold * threshold) {
+            Vector moved = actor::Location(self) - start;
+            if (moved.x * moved.x + moved.y * moved.y < threshold * threshold) {
                 if (adjust) {
                     moveBack(self, start);
                 }
@@ -583,7 +585,8 @@ namespace dx {
                     return 5;
                 }
             }
-            if ((actor::Location(self) - start).sizeSquared() < threshold * threshold) {
+            Vector moved = actor::Location(self) - start;
+            if (moved.x * moved.x + moved.y * moved.y < threshold * threshold) {
                 if (adjust) {
                     moveBack(self, start);
                 }
@@ -630,7 +633,8 @@ namespace dx {
                     return 5;
                 }
             }
-            if ((actor::Location(self) - start).sizeSquared() < threshold * threshold) {
+            Vector moved = actor::Location(self) - start;
+            if (moved.x * moved.x + moved.y * moved.y < threshold * threshold) {
                 if (adjust) {
                     moveBack(self, start);
                 }
@@ -752,11 +756,7 @@ namespace dx {
             float close = threshold * threshold;
             float moveSize = std::max(200.0f, actor::CollisionRadius(self));
             float moveSquared = moveSize * moveSize;
-#ifdef __vita__
-            int ticks = 36;
-#else
             int ticks = 100;
-#endif
             while (moving) {
                 Vector direction = destination - actor::Location(self);
                 float distance = direction.sizeSquared();
@@ -805,11 +805,7 @@ namespace dx {
             float close = threshold * threshold;
             float moveSize = std::max(200.0f, actor::CollisionRadius(self));
             float moveSquared = moveSize * moveSize;
-#ifdef __vita__
-            int ticks = 36;
-#else
             int ticks = 100;
-#endif
             while (moving) {
                 Vector direction = destination - actor::Location(self);
                 float distance = direction.sizeSquared();
@@ -868,17 +864,9 @@ namespace dx {
             float close = threshold * threshold;
             float moveSize = 16.0f;
             if (!objects::editorMode()) {
-#ifdef __vita__
-                moveSize = pawn::bCanJump(self) ? std::max(128.0f, actor::CollisionRadius(self)) : std::max(64.0f, actor::CollisionRadius(self) * 2.0f);
-#else
                 moveSize = pawn::bCanJump(self) ? std::max(128.0f, actor::CollisionRadius(self)) : actor::CollisionRadius(self);
-#endif
             }
-#ifdef __vita__
-            int ticks = 20;
-#else
             int ticks = 100;
-#endif
             float moveSquared = moveSize * moveSize;
             float maxZ = actor::CollisionHeight(self);
             if (goal) {
@@ -1529,7 +1517,6 @@ namespace dx {
             Vector dest {};
         };
         static VitaPathFailSlot vitaFindPathFail[128];
-        static VitaPathFailSlot vitaRandDestFail[128];
 
         inline size_t vitaPathFailKey(UObject* self, UObject* goal)
         {
@@ -1921,33 +1908,10 @@ namespace dx {
                 return;
             }
 #ifdef __vita__
-            struct VitaReachCache {
-                ULevel* level = nullptr;
-                UObject* pawn = nullptr;
-                UObject* target = nullptr;
-                uint64_t frame = 0;
-                Vector loc {};
-                Vector targetLoc {};
-                bool ok = false;
-            };
-            static VitaReachCache cache[128];
-            size_t slot = ((reinterpret_cast<uintptr_t>(self) >> 4) ^ (reinterpret_cast<uintptr_t>(target) >> 3)) & 127u;
-            VitaReachCache& s = cache[slot];
-            Vector curLoc = actor::Location(self);
-            Vector curTargetLoc = (target && target->data && !target->destroyed) ? actor::Location(target) : Vector {};
-            uint64_t curFrame = world().frame;
-            if (s.level == world().level && s.pawn == self && s.target == target
-                && curFrame >= s.frame && (curFrame - s.frame) < 4u
-                && (curLoc - s.loc).sizeSquared() < 12.0f * 12.0f
-                && (curTargetLoc - s.targetLoc).sizeSquared() < 12.0f * 12.0f) {
-                vm::retBool(result, s.ok);
-                return;
-            }
             uint64_t tr0 = sceKernelGetSystemTimeWide();
             bool ok = execActorReachable(self, target);
             vitaPawnNatProf.reachUs += static_cast<uint64_t>(sceKernelGetSystemTimeWide() - tr0);
             vitaPawnNatProf.reachCalls++;
-            s = { world().level, self, target, curFrame, curLoc, curTargetLoc, ok };
             vm::retBool(result, ok);
 #else
             vm::retBool(result, execActorReachable(self, target));
@@ -2063,7 +2027,7 @@ namespace dx {
             return 0;
         }
 
-        bool directionReachable(UObject* self, const Vector& focus, int32_t yaw, int32_t pitch, float minDist, float maxDist, Vector* bestDest, float scaleMultiplier = 1.0f)
+        bool directionReachable(UObject* self, Vector focus, int32_t yaw, int32_t pitch, float minDist, float maxDist, Vector* bestDest, float scaleMultiplier = 1.0f)
         {
             float minimumSquared = minDist * minDist;
             float maximumSquared = maxDist * maxDist;
@@ -2077,11 +2041,7 @@ namespace dx {
             }
             bool result = false;
             int moving = 1;
-#ifdef __vita__
-            int ticks = 36;
-#else
             int ticks = 100;
-#endif
             Vector best = original;
             int previous = distanceBand(minimumSquared, maximumSquared, (original - focus).sizeSquared());
             int mode = 0;
@@ -2098,18 +2058,6 @@ namespace dx {
                 return false;
             }
             Vector direction = rotationVector(rotation);
-            // Fast pre-reject for walking probes from self: if a zero-width ray at step-height hits
-            // solid level geometry closer than minDist, no walkMove chain in this direction can reach minDist.
-            if (mode == 1 && previous < 0 && minDist > step * 1.5f) {
-                Vector probeStart = original + Vector { 0.0f, 0.0f, pawn::MaxStepHeight(self) * 0.5f };
-                Vector probeEnd = probeStart + direction * (minDist - step * 0.5f);
-                if (!world().fastLineCheck(probeStart, probeEnd)) {
-                    if (bestDest) {
-                        *bestDest = best;
-                    }
-                    return false;
-                }
-            }
             Vector stepPositions[104];
             float stepDistSq[104];
             int stepCount = 0;
@@ -2226,27 +2174,17 @@ namespace dx {
                 return;
             }
             tries = std::max(tries, 1);
-#ifdef __vita__
-            tries = std::min(tries, 5);
-#endif
             if (multiplier < 0.0001f) {
                 multiplier = 0.0001f;
             } else if (!(multiplier < 1.0f)) {
                 multiplier = 1.0f;
             }
             Vector best = actor::Location(self);
-#ifdef __vita__
-            if (vitaPathFailRecent(vitaRandDestFail, self, nullptr, best, best)) {
-                *destination = best;
-                vm::retBool(result, false);
-                return;
-            }
-#endif
             uint8_t physics = actor::Physics(self);
             bool usePitch = !(physics == PHYS_Walking || (physics == PHYS_Swimming && !waterZone(zoneOf(self))));
             bool found = false;
             static const Name nameRandomBiasedRotation("RandomBiasedRotation");
-            for (; tries > 0; tries--) {
+            for (int t = 0; t < tries; t++) {
                 vm::Call call(self, nameRandomBiasedRotation);
                 call.i(centralYaw).f(yawDistribution).i(centralPitch).f(pitchDistribution).run();
                 Rotator rotation = call.returnValue() ? *reinterpret_cast<Rotator*>(call.returnValue()) : Rotator {};
@@ -2256,12 +2194,6 @@ namespace dx {
                     break;
                 }
             }
-#ifdef __vita__
-            if (!found) {
-                Vector curLoc = actor::Location(self);
-                vitaPathFailRecord(vitaRandDestFail, self, nullptr, curLoc, curLoc);
-            }
-#endif
             *destination = best;
             vm::retBool(result, found);
         }
@@ -2882,23 +2814,7 @@ namespace dx {
                 }
                 std::vector<std::pair<UObject*, float>> reached;
                 reached.reserve(list.size());
-                static uint64_t vitaReachFrame = 0;
-                static int vitaReachCalls = 0;
-                uint64_t curFrame = World::current ? World::current->frame : 0;
-                if (curFrame != vitaReachFrame) {
-                    vitaReachFrame = curFrame;
-                    vitaReachCalls = 0;
-                }
-                vitaReachCalls++;
-                const bool tightBudget = (vitaReachCalls > 2);
-                const int maxReached = (maximum >= 16) ? (tightBudget ? 4 : (sort ? 8 : 6)) : maximum;
-                const int maxTests = (maximum >= 16) ? (tightBudget ? 6 : 12) : maximum;
-                int tested = 0;
                 for (const auto& entry : list) {
-                    if (static_cast<int>(reached.size()) >= maxReached || tested >= maxTests) {
-                        break;
-                    }
-                    tested++;
                     if (actorReachable(self, entry.first, false)) {
                         reached.emplace_back(entry.first, std::sqrt(entry.second));
                     }

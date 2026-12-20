@@ -12,6 +12,7 @@
 #include <unordered_map>
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
+extern "C" void dxVitaLogAppend(const char* text, size_t len);
 #endif
 
 namespace dx {
@@ -2001,6 +2002,13 @@ namespace dx {
                 }
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "script error in state code of %s: %s\n", object->name.c_str(), error.what());
+#ifdef __vita__
+                char ebuf[256];
+                int en = std::snprintf(ebuf, sizeof(ebuf), "[VM_ERR] state code error in %s: %s\n", object->name.c_str(), error.what());
+                if (en > 0) {
+                    dxVitaLogAppend(ebuf, static_cast<size_t>(std::min<int>(en, static_cast<int>(sizeof(ebuf) - 1))));
+                }
+#endif
                 frame.code = nullptr;
             }
             natives().frame = saved;

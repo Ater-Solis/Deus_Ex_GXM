@@ -277,7 +277,7 @@ namespace dx::gxm {
         int frontBufferIndex = 0;
         int backBufferIndex = 0;
 
-        // Offscreen 3D scene RT (640x368 x3 color + shared depth)
+        // Offscreen 3D scene RT (960x544 x3 color + shared depth)
         SceGxmRenderTarget* offscreenRT = nullptr;
         RawMemBlock offscreenColorMem[DisplayBufferCount];
         SceGxmColorSurface offscreenColorSurface[DisplayBufferCount];
@@ -708,7 +708,7 @@ namespace dx::gxm {
         sceGxmDepthStencilSurfaceSetForceLoadMode(&displayDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&displayDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
 
-        // Offscreen 3D scene render target (640x368)
+        // Offscreen 3D scene render target (960x544 native)
         SceGxmRenderTargetParams offRtParams {};
         offRtParams.flags = 0;
         offRtParams.width = SceneWidth;

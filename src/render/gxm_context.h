@@ -15,9 +15,9 @@ namespace dx::gxm {
     constexpr int DisplayStride = 960;
     constexpr int DisplayBufferCount = 3;
 
-    constexpr int SceneWidth = 640;
-    constexpr int SceneHeight = 368;
-    constexpr int SceneStride = 640;
+    constexpr int SceneWidth = 960;
+    constexpr int SceneHeight = 544;
+    constexpr int SceneStride = 960;
 
     constexpr uint32_t MaxIdentityIndices = 131072;
     constexpr int32_t ProgramVariantCount = 9;

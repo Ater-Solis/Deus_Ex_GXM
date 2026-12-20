@@ -1039,26 +1039,66 @@ namespace dx {
             return nullptr;
         }
 #ifdef __vita__
-        // Cap simultaneous transient explosion debris (BloodDrop, ShellCasing, FleshFragment, Fragment)
-        // to prevent 100+ actor chain-reaction spikes (e.g., subway explosive crates).
+        // O(1) per-category ring/cap tracking for transient combat VFX and dynamic decals (excluding Shadow)
+        // so heavy firefights never balloon to 300+ actors or linearly scan actors[] on every bullet/hit.
+        int vitaVfxBucketIdx = -1;
+        static ULevel* vitaVfxCapLevel = nullptr;
+        static std::vector<UObject*> vitaVfxBuckets[8];
+        if (vitaVfxCapLevel != level) {
+            vitaVfxCapLevel = level;
+            for (auto& b : vitaVfxBuckets) {
+                b.clear();
+            }
+        }
         {
             static const Name nameBd("BloodDrop");
+            static const Name nameBs("BloodSpurt");
             static const Name nameSc("ShellCasing");
             static const Name nameFf("FleshFragment");
             static const Name nameFr("Fragment");
+            static const Name nameSt("SmokeTrail");
+            static const Name nameTr("Tracer");
+            static const Name nameDecal("Decal");
+            static const Name nameShadow("Shadow");
+            auto classIsOrChildOf = [](const UStruct* c, Name target) {
+                for (const UStruct* cur = c; cur; cur = cur->superStruct()) {
+                    if (cur->name == target) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             int cap = 0;
-            if (cls->name == nameBd) cap = 18;
-            else if (cls->name == nameSc) cap = 14;
-            else if (cls->name == nameFf) cap = 14;
-            else if (cls->isA(nameFr)) cap = 22;
-            if (cap > 0) {
-                int live = 0;
-                for (size_t i = firstDynamicActor; i < actors.size(); i++) {
-                    UObject* ex = actors[i];
-                    if (ex && !ex->destroyed && ex->cls == cls) {
-                        if (++live >= cap) {
-                            return nullptr;
-                        }
+            bool recycleOldest = false;
+            if (cls->name == nameBd) { vitaVfxBucketIdx = 0; cap = 4; }
+            else if (cls->name == nameBs) { vitaVfxBucketIdx = 1; cap = 3; }
+            else if (cls->name == nameSc) { vitaVfxBucketIdx = 2; cap = 8; }
+            else if (cls->name == nameFf) { vitaVfxBucketIdx = 3; cap = 6; }
+            else if (cls->name == nameSt) { vitaVfxBucketIdx = 4; cap = 6; }
+            else if (cls->name == nameTr) { vitaVfxBucketIdx = 5; cap = 8; }
+            else if (classIsOrChildOf(cls, nameFr)) { vitaVfxBucketIdx = 6; cap = 10; }
+            else if (classIsOrChildOf(cls, nameDecal) && !classIsOrChildOf(cls, nameShadow)) {
+                vitaVfxBucketIdx = 7;
+                cap = 24;
+                recycleOldest = true;
+            }
+            if (vitaVfxBucketIdx >= 0) {
+                auto& bucket = vitaVfxBuckets[vitaVfxBucketIdx];
+                size_t write = 0;
+                for (size_t i = 0; i < bucket.size(); i++) {
+                    UObject* ex = bucket[i];
+                    if (ex && !ex->destroyed && !actor::bDeleteMe(ex)) {
+                        bucket[write++] = ex;
+                    }
+                }
+                bucket.resize(write);
+                if (static_cast<int>(bucket.size()) >= cap) {
+                    if (recycleOldest) {
+                        UObject* oldest = bucket.front();
+                        bucket.erase(bucket.begin());
+                        destroy(oldest);
+                    } else {
+                        return nullptr;
                     }
                 }
             }
@@ -1083,7 +1123,7 @@ namespace dx {
         notifyVitaAllActorsCacheSpawn(a);
 #endif
         if (level) {
-            level->actors = actors;
+            level->actors.push_back(a);
         }
         actor::Tag(a) = tag.none() ? cls->name : tag;
         actor::Level(a) = levelInfo;
@@ -1103,8 +1143,12 @@ namespace dx {
             *reinterpret_cast<PointRegion*>(pawn::HeadRegion(a)) = { levelInfo, -1, 0 };
         }
         if (engineClasses().playerPawnExt && a->isA(engineClasses().playerPawnExt)) {
-            uint8_t* flagBase = a->propertyAddress(Name("flagBase"));
-            UClass* flagClass = objects::findClass("Extension.FlagBase");
+            static const Name nameFlagBase("flagBase");
+            static UClass* flagClass = nullptr;
+            if (!flagClass) {
+                flagClass = objects::findClass("Extension.FlagBase");
+            }
+            uint8_t* flagBase = a->propertyAddress(nameFlagBase);
             if (flagBase && flagClass && !*reinterpret_cast<UObject**>(flagBase)) {
                 *reinterpret_cast<UObject**>(flagBase) = objects::newObject(flagClass, objects::packageObject(Name("Transient")), Name(), 0);
             }
@@ -1113,15 +1157,21 @@ namespace dx {
             setOwner(a, owner);
         }
         actor::Instigator(a) = instigator;
-        vm::event(a, Name("Spawned"));
-        vm::event(a, Name("PreBeginPlay"));
-        vm::event(a, Name("BeginPlay"));
+        static const Name nameSpawned("Spawned");
+        static const Name namePreBeginPlay("PreBeginPlay");
+        static const Name nameBeginPlay("BeginPlay");
+        static const Name namePostBeginPlay("PostBeginPlay");
+        static const Name nameSetInitialState("SetInitialState");
+        static const Name namePostPostBeginPlay("PostPostBeginPlay");
+        vm::event(a, nameSpawned);
+        vm::event(a, namePreBeginPlay);
+        vm::event(a, nameBeginPlay);
         if (a->destroyed || actor::bDeleteMe(a)) {
             return nullptr;
         }
         setLocationZone(a, actor::Location(a));
         actor::LastRenderTime(a) = -10.0f;
-        vm::event(a, Name("PostBeginPlay"));
+        vm::event(a, namePostBeginPlay);
         if (a->destroyed) {
             return nullptr;
         }
@@ -1129,7 +1179,7 @@ namespace dx {
             destroy(a);
             return nullptr;
         }
-        vm::event(a, Name("SetInitialState"));
+        vm::event(a, nameSetInitialState);
         if (a->destroyed) {
             return nullptr;
         }
@@ -1139,13 +1189,18 @@ namespace dx {
                 findBase(a);
             }
         }
-        vm::event(a, Name("PostPostBeginPlay"));
+        vm::event(a, namePostPostBeginPlay);
         if (a->destroyed) {
             return nullptr;
         }
         if (inTick) {
             newlySpawned.push_back(a);
         }
+#ifdef __vita__
+        if (vitaVfxBucketIdx >= 0 && !a->destroyed && !actor::bDeleteMe(a)) {
+            vitaVfxBuckets[vitaVfxBucketIdx].push_back(a);
+        }
+#endif
         return a;
     }
 
@@ -1523,7 +1578,7 @@ namespace dx {
         }
         std::vector<size_t> vitaActiveTickIndices;
         UObject* vitaActiveTickLevel = nullptr;
-        size_t vitaActiveTickCount = 0;
+        uint64_t vitaActiveTickVersion = ~uint64_t(0);
     }
 
     void clearVitaTickClassCache()
@@ -1535,7 +1590,7 @@ namespace dx {
         }
         vitaActiveTickIndices.clear();
         vitaActiveTickLevel = nullptr;
-        vitaActiveTickCount = 0;
+        vitaActiveTickVersion = ~uint64_t(0);
     }
 #endif
 
@@ -1876,12 +1931,12 @@ namespace dx {
 #ifdef __vita__
             const bool profFrame = (frame & 7u) == 0u;
             vm::setVitaProfEnabled(profFrame);
-            const bool rebuildActive = (vitaActiveTickLevel != levelInfo) || (actors.size() != vitaActiveTickCount) || ((frame & 15u) == 5u);
+            const bool rebuildActive = (vitaActiveTickLevel != levelInfo) || (actorsVersion != vitaActiveTickVersion) || ((frame & 15u) == 5u);
             if (rebuildActive) {
                 vitaActiveTickIndices.clear();
                 vitaActiveTickIndices.reserve(512);
                 vitaActiveTickLevel = levelInfo;
-                vitaActiveTickCount = actors.size();
+                vitaActiveTickVersion = actorsVersion;
             }
             const size_t loopCount = rebuildActive ? (actors.size() > firstDynamicActor ? actors.size() - firstDynamicActor : 0) : vitaActiveTickIndices.size();
             UObject* playerWeapon = (localPlayer && !localPlayer->destroyed) ? pawn::Weapon(localPlayer) : nullptr;
@@ -1922,12 +1977,12 @@ namespace dx {
                         // Growing BloodPools tick at 15Hz (visually identical smooth growth);
                         // settled BloodPools and static decals tick at 3.75Hz with full delta accumulation.
                         if ((cf & VCF_BloodPool) && actor::DrawScale(a) < 1.0f) {
-                            if (((frame + static_cast<uint32_t>(i)) & 1u) != 0u) {
+                            if (((frame + static_cast<uint32_t>(i)) & 3u) != 0u) {
                                 actor::bTicked(a) = tickParity;
                                 if (rebuildActive) vitaActiveTickIndices.push_back(i);
                                 continue;
                             }
-                            actorDelta = std::min(delta * 2.0f, 0.15f);
+                            actorDelta = std::min(delta * 4.0f, 0.20f);
                         } else {
                             if (((frame + static_cast<uint32_t>(i)) & 7u) != 0u) {
                                 actor::bTicked(a) = tickParity;
@@ -2010,11 +2065,14 @@ namespace dx {
                             }
                             continue;
                         }
-                        // Holstered invisible NPC inventory items (not currently held weapon)
+                        // Holstered invisible NPC inventory items (not currently held or switching weapon)
                         if (aOwner && !aOwner->destroyed && aOwner != localPlayer && aOwner->cls
                             && (getVitaClassFlags(aOwner->cls) & VCF_ScriptedPawn)
                             && pawn::Weapon(aOwner) != a
-                            && actor::Physics(a) == PHYS_None) {
+                            && pawn::PendingWeapon(aOwner) != a
+                            && actor::Physics(a) == PHYS_None
+                            && actor::TimerRate(a) == 0.0f
+                            && (!a->stateFrame || (!a->stateFrame->code && !a->stateFrame->latentAction))) {
                             if (((frame + static_cast<uint32_t>(i)) & 7u) != 0u) {
                                 if (rebuildActive) vitaActiveTickIndices.push_back(i);
                                 continue;
@@ -2086,7 +2144,7 @@ namespace dx {
                     UObject* a = *it;
                     if (!a->destroyed && actor::bTicked(a) != tickParity) {
 #ifdef __vita__
-                        uint16_t ncf = getVitaClassFlags(a->cls);
+                        uint32_t ncf = getVitaClassFlags(a->cls);
                         if ((ncf & VCF_TinyDebris) && vitaGibTicked >= 4) {
                             actor::bTicked(a) = tickParity;
                             continue;
@@ -2159,7 +2217,7 @@ namespace dx {
                 vitaTickProf = {};
             }
 #else
-            if (!levelinfo::bPlayersOnly(levelInfo) && (frame & 1u) == 0u) {
+            if (!levelinfo::bPlayersOnly(levelInfo)) {
                 aiEvents();
             }
 #endif

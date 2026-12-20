@@ -57,49 +57,35 @@ namespace dx {
             int32_t height = index.vClamp;
             int32_t pitch = (width + 7) / 8;
             size_t offset = static_cast<size_t>(index.dataOffset) + static_cast<size_t>(light) * static_cast<size_t>(pitch * height);
-#ifdef __vita__
             shadow.assign(static_cast<size_t>(width * height), 0);
             if (offset + static_cast<size_t>(pitch * height) <= model->lightBits.size()) {
                 const uint8_t* source = model->lightBits.data() + offset;
+                static const int32_t weights[3][3] = { { 24, 40, 24 }, { 40, 64, 40 }, { 24, 40, 24 } };
                 for (int32_t y = 0; y < height; y++) {
-                    const uint8_t* srcRow = source + y * pitch;
+                    int32_t sy0 = y > 0 ? y - 1 : 0;
+                    int32_t sy2 = y + 1 < height ? y + 1 : height - 1;
+                    const uint8_t* r0 = source + sy0 * pitch;
+                    const uint8_t* r1 = source + y * pitch;
+                    const uint8_t* r2 = source + sy2 * pitch;
                     uint8_t* dstRow = shadow.data() + static_cast<size_t>(y * width);
                     for (int32_t x = 0; x < width; x++) {
-                        dstRow[x] = (srcRow[x >> 3] & (1 << (x & 7))) ? 255 : 0;
+                        int32_t sx0 = x > 0 ? x - 1 : 0;
+                        int32_t sx2 = x + 1 < width ? x + 1 : width - 1;
+                        int32_t b0 = (r0[sx0 >> 3] & (1 << (sx0 & 7))) ? weights[0][0] : 0;
+                        if (r0[x >> 3] & (1 << (x & 7))) b0 += weights[0][1];
+                        if (r0[sx2 >> 3] & (1 << (sx2 & 7))) b0 += weights[0][2];
+                        int32_t b1 = (r1[sx0 >> 3] & (1 << (sx0 & 7))) ? weights[1][0] : 0;
+                        if (r1[x >> 3] & (1 << (x & 7))) b1 += weights[1][1];
+                        if (r1[sx2 >> 3] & (1 << (sx2 & 7))) b1 += weights[1][2];
+                        int32_t b2 = (r2[sx0 >> 3] & (1 << (sx0 & 7))) ? weights[2][0] : 0;
+                        if (r2[x >> 3] & (1 << (x & 7))) b2 += weights[2][1];
+                        if (r2[sx2 >> 3] & (1 << (sx2 & 7))) b2 += weights[2][2];
+                        int32_t value = (b0 * 255) / 320 + (b1 * 255) / 320 + (b2 * 255) / 320;
+                        dstRow[x] = static_cast<uint8_t>(value);
                     }
                 }
             }
             return;
-#else
-            std::vector<uint8_t> bits(static_cast<size_t>(width * height), 0);
-            if (offset + static_cast<size_t>(pitch * height) <= model->lightBits.size()) {
-                const uint8_t* source = model->lightBits.data() + offset;
-                for (int32_t y = 0; y < height; y++) {
-                    for (int32_t x = 0; x < width; x++) {
-                        bits[static_cast<size_t>(y * width + x)] = (source[y * pitch + (x >> 3)] & (1 << (x & 7))) ? 1 : 0;
-                    }
-                }
-            }
-            static const int32_t weights[3][3] = { { 24, 40, 24 }, { 40, 64, 40 }, { 24, 40, 24 } };
-            shadow.assign(bits.size(), 0);
-            for (int32_t y = 0; y < height; y++) {
-                for (int32_t x = 0; x < width; x++) {
-                    int32_t value = 0;
-                    for (int32_t dy = -1; dy <= 1; dy++) {
-                        int32_t sy = std::clamp(y + dy, 0, height - 1);
-                        int32_t row = 0;
-                        for (int32_t dx = -1; dx <= 1; dx++) {
-                            int32_t sx = std::clamp(x + dx, 0, width - 1);
-                            if (bits[static_cast<size_t>(sy * width + sx)] > 0) {
-                                row += weights[dy + 1][dx + 1];
-                            }
-                        }
-                        value += row * 255 / 320;
-                    }
-                    shadow[static_cast<size_t>(y * width + x)] = static_cast<uint8_t>(value);
-                }
-            }
-#endif
         }
 
         void illuminate(UModel* model, const BspSurf& surf, const SurfaceLighting& lighting, UObject* light, const std::vector<uint8_t>& source, float time, LightmapClip& clip, std::vector<uint8_t>& illumination)
@@ -147,6 +133,30 @@ namespace dx {
                     }
                 }
             }
+        }
+
+        int32_t pointLeafModel(const UModel* model, const Vector& p)
+        {
+            if (!model || model->nodes.empty()) {
+                return -1;
+            }
+            int32_t nodeIndex = 0;
+            while (nodeIndex >= 0 && static_cast<size_t>(nodeIndex) < model->nodes.size()) {
+                const BspNode& node = model->nodes[static_cast<size_t>(nodeIndex)];
+                float d = node.plane.x * p.x + node.plane.y * p.y + node.plane.z * p.z - node.plane.w;
+                if (d >= 0.0f) {
+                    if (node.front < 0) {
+                        return node.leaf[1];
+                    }
+                    nodeIndex = node.front;
+                } else {
+                    if (node.back < 0) {
+                        return node.leaf[0];
+                    }
+                    nodeIndex = node.back;
+                }
+            }
+            return -1;
         }
 
         constexpr int32_t Padding = 2;
@@ -270,6 +280,45 @@ namespace dx {
                 entry.light = light;
                 entry.moving = lightMovesOnSurfaces(light);
                 lighting.lights.push_back(std::move(entry));
+            }
+            // If an opened mover face received no direct front-hemisphere light (e.g. angled hatch),
+            // apply soft indirect bounce from the gathered leaf lights so it doesn't stay pitch black.
+            if (lighting.lights.empty()) {
+                uint8_t maxB = 0;
+                for (uint8_t b : lighting.base) {
+                    if (b > maxB) maxB = b;
+                }
+                if (maxB <= 4) {
+                    for (UObject* light : *lights) {
+                        if (!lightOnSurfaces(light)) {
+                            continue;
+                        }
+                        PreparedLight pl = prepareLight(light, actor::Location(light));
+                        if (pl.radiusSquared <= 0.0f) {
+                            continue;
+                        }
+                        Vector col = lightColor(light, 0.0f);
+                        int64_t pal[3] = {
+                            static_cast<int64_t>(std::floor(col.x * 65536.0f)),
+                            static_cast<int64_t>(std::floor(col.y * 65536.0f)),
+                            static_cast<int64_t>(std::floor(col.z * 65536.0f)),
+                        };
+                        for (size_t idx = 0; idx < count; idx++) {
+                            float d2 = (pl.location - lighting.points[idx]).sizeSquared();
+                            if (d2 >= pl.radiusSquared) {
+                                continue;
+                            }
+                            float falloff = lightDistanceFalloff(d2 / pl.radiusSquared);
+                            int32_t intensity = static_cast<int32_t>(falloff * 140.0f);
+                            if (intensity > 0) {
+                                for (size_t c = 0; c < 3; c++) {
+                                    int64_t add = std::min((intensity * pal[c]) >> 16, int64_t { 48 });
+                                    lighting.base[idx * 3 + c] = static_cast<uint8_t>(std::min<int64_t>(lighting.base[idx * 3 + c] + add, 52));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return lighting;
         }
@@ -510,12 +559,20 @@ namespace dx {
                 pl.palette[2] = static_cast<int64_t>(std::floor(col.z * 65536.0f));
             }
 
+            std::vector<int32_t> surfLeaf(model->surfs.size(), -1);
+            for (const BspNode& node : model->nodes) {
+                if (node.surf >= 0 && static_cast<size_t>(node.surf) < surfLeaf.size() && surfLeaf[static_cast<size_t>(node.surf)] < 0 && node.leaf[1] >= 0) {
+                    surfLeaf[static_cast<size_t>(node.surf)] = node.leaf[1];
+                }
+            }
+
             std::atomic<size_t> nextJob { 0 };
             SDL_mutex* placeMutex = SDL_CreateMutex();
             struct FastWorkerCtx {
                 LightmapAtlas* atlas;
                 UModel* model;
                 const std::vector<Vector>* surfAmbient;
+                const std::vector<int32_t>* surfLeaf;
                 float time;
                 const LightmapTransform* transform;
                 const std::vector<size_t>* surfJobs;
@@ -663,6 +720,69 @@ namespace dx {
                                     }
                                 }
                             }
+                            if (!hasDynamic) {
+                                // If the entire surface baked completely pitch-black (e.g. a recessed BSP
+                                // pedestal under an overhanging table with an empty lightActors list, or a
+                                // hatch shaft wall in a zone with AmbientBrightness=0), add soft indirect
+                                // room bounce from lights in this surface's list or its front BSP leaf.
+                                // Dark rooms with no nearby lights remain dark.
+                                uint8_t maxBase = 0;
+                                for (size_t i = 0; i < count * 3; i++) {
+                                    if (base[i] > maxBase) {
+                                        maxBase = base[i];
+                                    }
+                                }
+                                if (maxBase <= 4) {
+                                    int32_t listStart = index.lightActors;
+                                    // Treat an empty light list (m->lights[listStart] == nullptr) the same as -1!
+                                    if (listStart >= 0 && (static_cast<size_t>(listStart) >= m->lights.size() || !m->lights[static_cast<size_t>(listStart)])) {
+                                        listStart = -1;
+                                    }
+                                    if (listStart < 0 && !m->leaves.empty()) {
+                                        int32_t lf = (surfIndex < ctx->surfLeaf->size()) ? (*ctx->surfLeaf)[surfIndex] : -1;
+                                        if (lf < 0 && count > 0) {
+                                            Vector center = points[count / 2];
+                                            lf = pointLeafModel(m, center + normal * 8.0f);
+                                            if (lf < 0) {
+                                                lf = pointLeafModel(m, center + normal * 24.0f);
+                                            }
+                                        }
+                                        if (lf >= 0 && static_cast<size_t>(lf) < m->leaves.size()) {
+                                            listStart = m->leaves[static_cast<size_t>(lf)].permeating;
+                                        }
+                                    }
+                                    if (listStart >= 0) {
+                                        for (size_t slot = static_cast<size_t>(listStart); slot < m->lights.size(); slot++) {
+                                            UObject* light = m->lights[slot];
+                                            if (!light) {
+                                                break;
+                                            }
+                                            const PreLight& pl = (*ctx->preLights)[slot];
+                                            if (!pl.onSurfaces || pl.prepared.radiusSquared <= 0.0f) {
+                                                continue;
+                                            }
+                                            for (size_t idx = 0; idx < count; idx++) {
+                                                Vector delta = pl.prepared.location - points[idx];
+                                                float d2 = delta.sizeSquared();
+                                                if (d2 >= pl.prepared.radiusSquared) {
+                                                    continue;
+                                                }
+                                                float falloff = lightDistanceFalloff(d2 / pl.prepared.radiusSquared);
+                                                if (falloff <= 0.0f) {
+                                                    continue;
+                                                }
+                                                int32_t intensity = static_cast<int32_t>(falloff * 140.0f);
+                                                if (intensity > 0) {
+                                                    for (size_t c = 0; c < 3; c++) {
+                                                        int64_t add = std::min((intensity * pl.palette[c]) >> 16, int64_t { 48 });
+                                                        base[idx * 3 + c] = static_cast<uint8_t>(std::min<int64_t>(base[idx * 3 + c] + add, 52));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             SurfaceLighting dynLighting;
                             const std::vector<uint8_t>* finalBytes = &base;
                             if (hasDynamic) {
@@ -720,10 +840,10 @@ namespace dx {
                 }
             };
 
-            FastWorkerCtx ctx0 { this, model, &surfAmbient, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0 };
-            FastWorkerCtx ctx1 { this, model, &surfAmbient, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0x20000 };
-            FastWorkerCtx ctx2 { this, model, &surfAmbient, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0x40000 };
-            FastWorkerCtx ctx3 { this, model, &surfAmbient, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0x80000 };
+            FastWorkerCtx ctx0 { this, model, &surfAmbient, &surfLeaf, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0 };
+            FastWorkerCtx ctx1 { this, model, &surfAmbient, &surfLeaf, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0x20000 };
+            FastWorkerCtx ctx2 { this, model, &surfAmbient, &surfLeaf, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0x40000 };
+            FastWorkerCtx ctx3 { this, model, &surfAmbient, &surfLeaf, time, &transform, &surfJobs, &preLights, &surfAnimated, &nextJob, placeMutex, 0x80000 };
             SDL_Thread* t1 = SDL_CreateThread(FastEntry::run, "lm_c1", &ctx1);
             SDL_Thread* t2 = SDL_CreateThread(FastEntry::run, "lm_c2", &ctx2);
             SDL_Thread* t3 = SDL_CreateThread(FastEntry::run, "lm_c3", &ctx3);

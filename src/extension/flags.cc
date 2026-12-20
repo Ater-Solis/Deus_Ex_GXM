@@ -54,12 +54,33 @@ namespace dx::extension {
 
         int32_t bucketOf(Name name)
         {
+#ifdef __vita__
+            static std::vector<int8_t> bucketCache;
+            uint32_t idx = name.index();
+            if (idx < bucketCache.size() && bucketCache[idx] >= 0) {
+                return bucketCache[idx];
+            }
+            const std::string& text = name.str();
+            uint32_t hash = 0;
+            for (char c : text) {
+                hash = hash * 31u + static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            int32_t b = static_cast<int32_t>(hash % HashSize);
+            if (idx < 65536u) {
+                if (idx >= bucketCache.size()) {
+                    bucketCache.resize(idx + 256u, -1);
+                }
+                bucketCache[idx] = static_cast<int8_t>(b);
+            }
+            return b;
+#else
             const std::string& text = name.str();
             uint32_t hash = 0;
             for (char c : text) {
                 hash = hash * 31u + static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(c)));
             }
             return static_cast<int32_t>(hash % HashSize);
+#endif
         }
 
         UFlagBase* self(UObject* object)
@@ -72,14 +93,18 @@ namespace dx::extension {
             if (!base) {
                 return nullptr;
             }
-            objects::ensureLoaded(base);
             if (!base->data) {
-                return nullptr;
+                objects::ensureLoaded(base);
+                if (!base->data) {
+                    return nullptr;
+                }
             }
             for (UObject* flag = flagbase::hashTable(base, bucketOf(name)); flag; flag = flag::nextFlag(flag)) {
-                objects::ensureLoaded(flag);
                 if (!flag->data) {
-                    break;
+                    objects::ensureLoaded(flag);
+                    if (!flag->data) {
+                        break;
+                    }
                 }
                 if (flag::FlagName(flag) == name && flag::flagType(flag) == type) {
                     return flag;
@@ -90,10 +115,28 @@ namespace dx::extension {
 
         uint8_t* valueOf(UObject* flag, uint8_t type)
         {
-            if (!flag || type >= 7) {
+            if (!flag || type >= 7 || !flag->data) {
                 return nullptr;
             }
+#ifdef __vita__
+            static size_t cachedOffsets[7] = { ~size_t(0), ~size_t(0), ~size_t(0), ~size_t(0), ~size_t(0), ~size_t(0), ~size_t(0) };
+            size_t off = cachedOffsets[type];
+            if (off == ~size_t(0)) {
+                static const Name cachedNames[7] = {
+                    Name(valueNames[0]), Name(valueNames[1]), Name(valueNames[2]),
+                    Name(valueNames[3]), Name(valueNames[4]), Name(valueNames[5]), Name(valueNames[6]),
+                };
+                if (UProperty* p = flag->cls ? flag->cls->findProperty(cachedNames[type]) : nullptr) {
+                    off = p->offset;
+                    cachedOffsets[type] = off;
+                } else {
+                    return nullptr;
+                }
+            }
+            return flag->data + off;
+#else
             return flag->propertyAddress(Name(valueNames[type]));
+#endif
         }
 
         UObject* obtainFlag(UObject* base, Name name, uint8_t type, bool add, bool hasExpiration, int32_t expiration)

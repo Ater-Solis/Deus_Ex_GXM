@@ -66,11 +66,39 @@ namespace dx {
 
         void collectNodes(World& world, UModel* model, DecalPiece& piece)
         {
+            Vector pMin = piece.vertices[0];
+            Vector pMax = piece.vertices[0];
+            for (size_t k = 1; k < 4; k++) {
+                const Vector& v = piece.vertices[k];
+                pMin.x = std::min(pMin.x, v.x);
+                pMin.y = std::min(pMin.y, v.y);
+                pMin.z = std::min(pMin.z, v.z);
+                pMax.x = std::max(pMax.x, v.x);
+                pMax.y = std::max(pMax.y, v.y);
+                pMax.z = std::max(pMax.z, v.z);
+            }
+            pMin.x -= 2.0f; pMin.y -= 2.0f; pMin.z -= 2.0f;
+            pMax.x += 2.0f; pMax.y += 2.0f; pMax.z += 2.0f;
+            static std::vector<Vector> polygon;
             for (int32_t node : surfNodes(world, model, piece.surf)) {
-                if (model->nodes[static_cast<size_t>(node)].numVertices == 0) {
+                const BspNode& bn = model->nodes[static_cast<size_t>(node)];
+                if (bn.numVertices == 0) {
                     continue;
                 }
-                std::vector<Vector> polygon(piece.vertices.begin(), piece.vertices.end());
+                const Vector& v0 = nodePoint(model, bn, 0);
+                float nMinX = v0.x, nMaxX = v0.x;
+                float nMinY = v0.y, nMaxY = v0.y;
+                float nMinZ = v0.z, nMaxZ = v0.z;
+                for (int32_t i = 1; i < bn.numVertices; i++) {
+                    const Vector& vi = nodePoint(model, bn, i);
+                    if (vi.x < nMinX) nMinX = vi.x; else if (vi.x > nMaxX) nMaxX = vi.x;
+                    if (vi.y < nMinY) nMinY = vi.y; else if (vi.y > nMaxY) nMaxY = vi.y;
+                    if (vi.z < nMinZ) nMinZ = vi.z; else if (vi.z > nMaxZ) nMaxZ = vi.z;
+                }
+                if (nMaxX < pMin.x || nMinX > pMax.x || nMaxY < pMin.y || nMinY > pMax.y || nMaxZ < pMin.z || nMinZ > pMax.z) {
+                    continue;
+                }
+                polygon.assign(piece.vertices.begin(), piece.vertices.end());
                 clipDecalPolygon(model, node, polygon);
                 if (!polygon.empty()) {
                     piece.nodes.push_back(node);
@@ -169,7 +197,7 @@ namespace dx {
         }
         objects::ensureLoaded(texture);
 #ifdef __vita__
-        decal::MultiDecalLevel(decal) = std::min(decal::MultiDecalLevel(decal), 2);
+        decal::MultiDecalLevel(decal) = 0;
 #else
         decal::MultiDecalLevel(decal) = std::min(decal::MultiDecalLevel(decal), 4);
 #endif
