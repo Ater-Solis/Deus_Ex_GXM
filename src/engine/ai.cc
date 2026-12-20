@@ -523,14 +523,24 @@ namespace dx {
         visibility = static_cast<float>(static_cast<double>(visibility) * size * 64.0);
         if (checkDirection && visibility > 0.0f) {
             float horizontalFov = pawn::AIHorizontalFov(self);
-            float horizontalBlur = static_cast<float>(std::atan(std::sqrt(radiusSquared / distanceSquared)) * 114.59155902616465);
             Rotator base = actor::Rotation(self);
             if (engineClasses().playerPawn && self->isA(engineClasses().playerPawn)) {
                 base = pawn::ViewRotation(self);
             }
             const Rotator& add = pawn::AIAddViewRotation(self);
             Rotator viewRotation { base.pitch + add.pitch, base.yaw + add.yaw, base.roll + add.roll };
-            Vector local = transformVector(rotationAxes(viewRotation), dir);
+            Coords viewAxes = rotationAxes(viewRotation);
+#ifdef __vita__
+            // Fast-reject targets completely behind the viewer's eye plane when FOV < 160 deg
+            if (horizontalFov <= 150.0f && distanceSquared > 4.0 * radiusSquared) {
+                float fwd = dir.dot(viewAxes.xAxis);
+                if (fwd < -actor::CollisionRadius(other)) {
+                    return 0.0f;
+                }
+            }
+#endif
+            float horizontalBlur = static_cast<float>(std::atan(std::sqrt(radiusSquared / distanceSquared)) * 114.59155902616465);
+            Vector local = transformVector(viewAxes, dir);
             Rotator angles = vectorRotation(local);
             float horizontal = fovFactor(static_cast<float>(static_cast<double>(angles.yaw) * 360.0 * (1.0 / 65536.0)), horizontalFov, horizontalBlur);
             if (horizontal <= 0.0f) {
@@ -576,7 +586,11 @@ namespace dx {
                 if (!seen) {
                     seen = aiLineClear(self, other, location - Vector { 0, 0, actor::CollisionHeight(other) }, eye);
                 }
-                if (!player) {
+                if (!player
+#ifdef __vita__
+                    && distanceSquared <= 360000.0
+#endif
+                ) {
                     Vector side = Vector { dir.x, dir.y, 0 }.normal();
                     float radius = actor::CollisionRadius(other);
                     if (!seen) {

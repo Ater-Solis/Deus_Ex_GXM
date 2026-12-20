@@ -3,6 +3,7 @@
 #include "deusex/deusex.h"
 #include "engine/actor.h"
 #include "engine/ai.h"
+#include "engine/path_builder.h"
 #include "engine/props_consys.h"
 #include "engine/props_deusex.h"
 #include "engine/props_extension.h"
@@ -169,7 +170,20 @@ namespace dx {
             double r = static_cast<double>(actor::CollisionRadius(other));
             double h = static_cast<double>(actor::CollisionHeight(other));
             double size = (h * h + r * r) / distSq;
-            return size > static_cast<double>(pawn::MinAngularSize(self));
+            if (size <= static_cast<double>(pawn::MinAngularSize(self))) {
+                return false;
+            }
+            float horizontalFov = pawn::AIHorizontalFov(self);
+            if (horizontalFov <= 150.0f && distSq > 4.0 * r * r) {
+                Rotator base = actor::Rotation(self);
+                const Rotator& add = pawn::AIAddViewRotation(self);
+                Rotator viewRot { base.pitch + add.pitch, base.yaw + add.yaw, base.roll + add.roll };
+                Vector fwdAxis = rotationAxes(viewRot).xAxis;
+                if (dir.dot(fwdAxis) < -actor::CollisionRadius(other)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         // =========================================================================
@@ -1429,6 +1443,141 @@ namespace dx {
         }
 
         // =========================================================================
+        // 17. DeusEx.ScriptedPawn.Attacking.PickDestination (script=508, props=9)
+        // =========================================================================
+        void aotScriptedPawnAttackingPickDestination(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offReturn = 0;
+            static size_t offDestPoint = 0;
+            static size_t offDestLoc = 0;
+            static size_t offBCrouching = 0;
+            static size_t offCrouchTimer = 0;
+            static size_t offBDefendHome = 0;
+            static size_t offBAvoidHarm = 0;
+            static UClass* projClass = nullptr;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offReturn = fn->returnParm->offset;
+                offDestPoint = propOffsetOrZero(self->cls, "destPoint");
+                offDestLoc = propOffsetOrZero(self->cls, "destLoc");
+                offBCrouching = propOffsetOrZero(self->cls, "bCrouching");
+                offCrouchTimer = propOffsetOrZero(self->cls, "CrouchTimer");
+                offBDefendHome = propOffsetOrZero(self->cls, "bDefendHome");
+                offBAvoidHarm = propOffsetOrZero(self->cls, "bAvoidHarm");
+                projClass = objects::findClass("Engine.Projectile");
+                layoutInit = true;
+            }
+
+            // If bAvoidHarm is enabled and there is an active projectile in the map, delegate to bytecode
+            // so GetProjectileList / IsLocationDangerous run with 100% exact struct layout.
+            const bool bAvoidHarm = offBAvoidHarm && (*reinterpret_cast<const uint32_t*>(self->data + offBAvoidHarm) != 0);
+            if (bAvoidHarm && projClass) {
+                auto projs = engine::cachedActorsOfClass(projClass);
+                if (projs && !projs->empty()) {
+                    for (UObject* pr : *projs) {
+                        if (pr && !pr->destroyed && pr->data) {
+                            frame.code = frame.node->script.data();
+                            vm::execute(frame);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (offDestPoint) {
+                *reinterpret_cast<UObject**>(self->data + offDestPoint) = nullptr;
+            }
+            if (offDestLoc) {
+                *reinterpret_cast<Vector*>(self->data + offDestLoc) = Vector {};
+            }
+            uint8_t destType = 0;
+            UObject* enemy = pawn::Enemy(self);
+            if (!enemy || enemy->destroyed || !enemy->data) {
+                locals[offReturn] = destType;
+                return;
+            }
+            const bool bCrouching = offBCrouching && (*reinterpret_cast<const uint32_t*>(self->data + offBCrouching) != 0);
+            const float crouchTimer = offCrouchTimer ? *reinterpret_cast<const float*>(self->data + offCrouchTimer) : 0.0f;
+            if (bCrouching && crouchTimer > 0.0f) {
+                destType = 2;
+            }
+
+            static const Name nameAICanShoot("AICanShoot");
+            static const Name nameCompBestPos("ComputeBestFiringPosition");
+            static const Name nameIsNearHome("IsNearHome");
+
+            if (destType == 0) {
+                bool canShoot = false;
+                {
+                    vm::Call c(self, nameAICanShoot);
+                    c.obj(enemy).b(true).b(false).f(0.025f).run();
+                    if (uint8_t* rv = c.returnValue()) {
+                        canShoot = (*reinterpret_cast<const uint32_t*>(rv) != 0);
+                    }
+                }
+                if (canShoot || pawnActorReachable(self, enemy)) {
+                    Vector tempVect {};
+                    vm::Call c(self, nameCompBestPos);
+                    c.v(tempVect).run();
+                    if (uint8_t* rv = c.returnValue()) {
+                        destType = *rv;
+                    }
+                    if (destType == 1) {
+                        if (uint8_t* p0 = c.parameter(0)) {
+                            tempVect = *reinterpret_cast<const Vector*>(p0);
+                        }
+                        if (offDestLoc) {
+                            *reinterpret_cast<Vector*>(self->data + offDestLoc) = tempVect;
+                        }
+                    }
+                }
+            }
+
+            const bool bDefendHome = offBDefendHome && (*reinterpret_cast<const uint32_t*>(self->data + offBDefendHome) != 0);
+            auto isNearHome = [&](const Vector& pt) -> bool {
+                if (!bDefendHome) {
+                    return true;
+                }
+                vm::Call c(self, nameIsNearHome);
+                c.v(pt).run();
+                uint8_t* rv = c.returnValue();
+                return rv && (*reinterpret_cast<const uint32_t*>(rv) != 0);
+            };
+
+            if (destType == 0) {
+                UObject* bestPath = nullptr;
+                pawn::MoveTarget(self) = pawnFindPathToward(self, enemy, false, bestPath, true) ? bestPath : nullptr;
+                UObject* mt = pawn::MoveTarget(self);
+                if (mt && !mt->destroyed && mt->data) {
+                    if (isNearHome(actor::Location(mt))) {
+                        if (offDestPoint) {
+                            *reinterpret_cast<UObject**>(self->data + offDestPoint) = mt;
+                        }
+                        destType = 1;
+                    }
+                }
+            }
+
+            if (destType == 0) {
+                Rotator enemyDir = vectorRotation(actor::Location(enemy) - actor::Location(self));
+                float frand = static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX);
+                float mult = frand * 0.4f + 0.35f;
+                Vector tempVect {};
+                if (pawnPickRandomDestination(self, 60.0f, 150.0f, enemyDir.yaw, 0.5f, enemyDir.pitch, 0.5f, 2, mult, tempVect)) {
+                    if (isNearHome(tempVect)) {
+                        destType = 1;
+                        if (offDestLoc) {
+                            *reinterpret_cast<Vector*>(self->data + offDestLoc) = tempVect;
+                        }
+                    }
+                }
+            }
+
+            locals[offReturn] = destType;
+        }
+
+        // =========================================================================
         // 12. DeusEx.ScriptedPawn.Attacking.Tick (script=390, props=6)
         // =========================================================================
         void aotScriptedPawnAttackingTick(UObject* self, uint8_t* locals, Frame& frame)
@@ -1991,6 +2140,7 @@ namespace dx {
             vm::registerAot("DeusEx.LaserTrigger.Tick", 631, 4, aotLaserTriggerTick);
             // Phase 3
             vm::registerAot("DeusEx.ScriptedPawn.AICanShoot", 1177, 24, aotScriptedPawnAICanShoot);
+            vm::registerAot("DeusEx.ScriptedPawn.Attacking.PickDestination", 508, 9, aotScriptedPawnAttackingPickDestination);
         }
     }
 }

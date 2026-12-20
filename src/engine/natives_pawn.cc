@@ -2975,9 +2975,44 @@ namespace dx {
         return pointReachable(pawn, point, knowVisible);
     }
 
+    bool pawnActorReachable(UObject* pawn, UObject* target)
+    {
+        return execActorReachable(pawn, target);
+    }
+
     bool pawnFindPathToward(UObject* pawn, UObject* goal, bool singlePath, UObject*& bestPath, bool clear)
     {
         return findPathToward(pawn, goal, singlePath, bestPath, clear);
+    }
+
+    bool pawnPickRandomDestination(UObject* self, float minDist, float maxDist, int32_t centralYaw, float yawDistribution, int32_t centralPitch, float pitchDistribution, int32_t tries, float multiplier, Vector& destination)
+    {
+        if (!World::current || !world().level) {
+            return false;
+        }
+        tries = std::max(tries, 1);
+        if (multiplier < 0.0001f) {
+            multiplier = 0.0001f;
+        } else if (!(multiplier < 1.0f)) {
+            multiplier = 1.0f;
+        }
+        Vector best = actor::Location(self);
+        uint8_t physics = actor::Physics(self);
+        bool usePitch = !(physics == PHYS_Walking || (physics == PHYS_Swimming && !waterZone(zoneOf(self))));
+        bool found = false;
+        static const Name nameRandomBiasedRotation("RandomBiasedRotation");
+        for (int t = 0; t < tries; t++) {
+            vm::Call call(self, nameRandomBiasedRotation);
+            call.i(centralYaw).f(yawDistribution).i(centralPitch).f(pitchDistribution).run();
+            Rotator rotation = call.returnValue() ? *reinterpret_cast<Rotator*>(call.returnValue()) : Rotator {};
+            int32_t pitch = usePitch ? rotation.pitch : 0;
+            found = directionReachable(self, actor::Location(self), rotation.yaw, pitch, minDist / multiplier, maxDist / multiplier, &best, multiplier);
+            if (found) {
+                break;
+            }
+        }
+        destination = best;
+        return found;
     }
 
     int pawnWalkMove(UObject* pawn, Vector delta, CheckResult& hit, UObject* goal, float threshold, bool adjust)
