@@ -1043,7 +1043,7 @@ namespace dx {
         // so heavy firefights never balloon to 300+ actors or linearly scan actors[] on every bullet/hit.
         int vitaVfxBucketIdx = -1;
         static ULevel* vitaVfxCapLevel = nullptr;
-        static std::vector<UObject*> vitaVfxBuckets[8];
+        static std::vector<UObject*> vitaVfxBuckets[9];
         if (vitaVfxCapLevel != level) {
             vitaVfxCapLevel = level;
             for (auto& b : vitaVfxBuckets) {
@@ -1059,6 +1059,7 @@ namespace dx {
             static const Name nameSt("SmokeTrail");
             static const Name nameTr("Tracer");
             static const Name nameSp("Spark");
+            static const Name nameMf("MuzzleFlash");
             static const Name nameDecal("Decal");
             static const Name nameShadow("Shadow");
             auto classIsOrChildOf = [](const UStruct* c, Name target) {
@@ -1078,6 +1079,7 @@ namespace dx {
             else if (cls->name == nameSt) { vitaVfxBucketIdx = 4; cap = 5; }
             else if (cls->name == nameTr) { vitaVfxBucketIdx = 5; cap = 4; }
             else if (cls->name == nameSp) { vitaVfxBucketIdx = 6; cap = 4; }
+            else if (cls->name == nameMf) { vitaVfxBucketIdx = 8; cap = 4; }
             else if (classIsOrChildOf(cls, nameFr)) { vitaVfxBucketIdx = 6; cap = 6; }
             else if (classIsOrChildOf(cls, nameDecal) && !classIsOrChildOf(cls, nameShadow)) {
                 vitaVfxBucketIdx = 7;

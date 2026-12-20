@@ -53,6 +53,9 @@ namespace dx {
             double lightsMs = 0.0;
             double visMs = 0.0;
             double skyMs = 0.0;
+            double mirrorsMs = 0.0;
+            double coronasMs = 0.0;
+            double beginEndMs = 0.0;
             double worldMs = 0.0;
             double worldGatherMs = 0.0;
             double actorsMs = 0.0;
@@ -6624,7 +6627,7 @@ namespace dx {
                     bool reusedLodTris = false;
                     if (doLod) {
                         bool canReuseLodTris = cache.lodTriangles && !cache.triangles.empty()
-                            && cache.lodTarget >= 0.0f && std::abs(cache.lodTarget - job.targetSubset) <= 4.0f;
+                            && cache.lodTarget >= 0.0f && std::abs(cache.lodTarget - job.targetSubset) <= 12.0f;
                         if (doMorph) {
                             lodAlphas.assign(job.lodMesh->modelVerts, 0.0f);
                             float inverse = 1.0f / (job.targetSubset * job.lodMesh->lodMorph);
@@ -8650,9 +8653,21 @@ namespace dx {
     void SceneRenderer::drawScene(ULevel* level, const std::vector<UObject*>& actors, const Vector& location, const Rotator& rotation, float fov, UObject* viewActor)
     {
         device->flushCanvas();
+#ifdef __vita__
+        auto tBeg0 = std::chrono::steady_clock::now();
+#endif
         device->beginScene(frameWidth, frameHeight, options.multisample, renderMode == RenderMode::Textured ? options.ambientOcclusion : OcclusionQuality::Off);
+#ifdef __vita__
+        vitaProf.beginEndMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tBeg0).count();
+#endif
         drawSceneRect(level, actors, location, rotation, fov, viewActor, 0, 0, frameWidth, frameHeight);
+#ifdef __vita__
+        auto tEnd0 = std::chrono::steady_clock::now();
+#endif
         device->endScene(frameWidth, frameHeight, options.fxaa);
+#ifdef __vita__
+        vitaProf.beginEndMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEnd0).count();
+#endif
         device->useShader();
     }
 
@@ -8850,6 +8865,7 @@ namespace dx {
         if (fullFrame) {
             vitaProf.skyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSky0).count();
             vitaMirrorsDrawnThisFrame = 0;
+            auto tMir0 = std::chrono::steady_clock::now();
             if ((!levelData.mirrors.empty() || !moverMirrors.empty()) && !wireframe) {
                 drawMirrors(view, actors);
                 if (vitaMirrorsDrawnThisFrame > 0) {
@@ -8857,6 +8873,7 @@ namespace dx {
                     device->clear(false, true, 1.0f);
                 }
             }
+            vitaProf.mirrorsMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tMir0).count();
             collectVolumetrics(view);
         }
 #else
@@ -8879,7 +8896,9 @@ namespace dx {
             drawFrameContent(view, actors, viewActor, fullFrame);
 #ifdef __vita__
             if (fullFrame) {
+                auto tCor0 = std::chrono::steady_clock::now();
                 drawCoronas(view, x, y, width, height);
+                vitaProf.coronasMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCor0).count();
             }
 #else
             drawCoronas(view, x, y, width, height);
@@ -8929,8 +8948,9 @@ namespace dx {
             vitaProf.frames++;
             if (vitaProf.frames >= 60) {
                 double inv = 1.0 / static_cast<double>(vitaProf.frames);
-                vitaRenderLog("[SceneRenderer] avg(60f): lights=%.1fms vis=%.1fms sky=%.1fms(a=%d) world=%.1fms(g=%.1f) actors=%.1fms trans=%.1fms(s=%d i=%d fog=%.1f) (cull=%.1f setup=%.1f work=%.1f draw=%.1f[gpuS=%.1f mw=%.1f(h=%.1f m=%.1f max=%.1f:%s) br=%.1f sp=%.1f] flush=%.1f[dec=%.1f] n=%d hit=%d miss=%d)\n",
+                vitaRenderLog("[SceneRenderer] avg(60f): lights=%.1fms vis=%.1fms sky=%.1fms(a=%d) mir=%.1fms cor=%.1fms be=%.1fms world=%.1fms(g=%.1f) actors=%.1fms trans=%.1fms(s=%d i=%d fog=%.1f) (cull=%.1f setup=%.1f work=%.1f draw=%.1f[gpuS=%.1f mw=%.1f(h=%.1f m=%.1f max=%.1f:%s) br=%.1f sp=%.1f] flush=%.1f[dec=%.1f] n=%d hit=%d miss=%d)\n",
                     vitaProf.lightsMs * inv, vitaProf.visMs * inv, vitaProf.skyMs * inv, vitaProf.skyActorsCount / vitaProf.frames,
+                    vitaProf.mirrorsMs * inv, vitaProf.coronasMs * inv, vitaProf.beginEndMs * inv,
                     vitaProf.worldMs * inv, vitaProf.worldGatherMs * inv, vitaProf.actorsMs * inv, vitaProf.transMs * inv,
                     vitaProf.transSurfs / vitaProf.frames, vitaProf.transItems / vitaProf.frames, vitaProf.fogMs * inv,
                     vitaProf.actorCullMs * inv, vitaProf.preposeSetupMs * inv, vitaProf.preposeWorkMs * inv,

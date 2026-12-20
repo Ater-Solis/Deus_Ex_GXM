@@ -96,6 +96,14 @@ namespace dx {
             return true;
         }
 
+        inline float callFloat0(UObject* self, Name fnName)
+        {
+            vm::Call c(self, fnName);
+            c.run();
+            uint8_t* ret = c.returnValue();
+            return ret ? *reinterpret_cast<float*>(ret) : 0.0f;
+        }
+
         inline float callFloatObj(UObject* self, Name fnName, UObject* arg0)
         {
             vm::Call c(self, fnName);
@@ -186,6 +194,89 @@ namespace dx {
             return true;
         }
 
+        inline void updateReactionLevelNative(UObject* self, bool bRise, float deltaSeconds)
+        {
+            static bool offInit = false;
+            static size_t offReactionLevel = 0;
+            static size_t offSurprisePeriod = 0;
+            if (__builtin_expect(!offInit, 0)) {
+                UClass* spCls = engineClasses().scriptedPawn ? engineClasses().scriptedPawn : self->cls;
+                offReactionLevel = propOffsetOrZero(spCls, "ReactionLevel");
+                offSurprisePeriod = propOffsetOrZero(spCls, "SurprisePeriod");
+                offInit = true;
+            }
+            if (!offReactionLevel) {
+                return;
+            }
+            float& reactionLevel = *reinterpret_cast<float*>(self->data + offReactionLevel);
+            if (bRise) {
+                if (reactionLevel < 1.0f) {
+                    float surpriseTime = offSurprisePeriod ? *reinterpret_cast<const float*>(self->data + offSurprisePeriod) : 0.0f;
+                    if (surpriseTime <= 0.0f) {
+                        surpriseTime = 1e-8f;
+                    }
+                    reactionLevel += deltaSeconds / surpriseTime;
+                    if (reactionLevel > 1.0f) {
+                        reactionLevel = 1.0f;
+                    }
+                }
+            } else {
+                if (reactionLevel > 0.0f) {
+                    reactionLevel -= deltaSeconds / 7.0f;
+                    if (reactionLevel < 0.0f) {
+                        reactionLevel = 0.0f;
+                    }
+                }
+            }
+        }
+
+        inline float computeActorVisibilityNative(UObject* self, UObject* seeActor)
+        {
+            if (seeActor && engineClasses().deusExPlayer && seeActor->isA(engineClasses().deusExPlayer)) {
+                static const Name nameCalcPlayerVis("CalculatePlayerVisibility");
+                return callFloatObj(seeActor, nameCalcPlayerVis, self);
+            }
+            return 1.0f;
+        }
+
+        struct EnemyLosCacheEntry {
+            UObject* viewer = nullptr;
+            UObject* target = nullptr;
+            Vector viewerLoc {};
+            Vector targetLoc {};
+            float timeStamp = -100.0f;
+            float visibility = 0.0f;
+        };
+
+        inline float cachedEnemyVisibility(UObject* self, UObject* candidate, bool bPlayer)
+        {
+            if (bPlayer || !World::current) {
+                float visArg = computeActorVisibilityNative(self, candidate);
+                return aiCanSee(self, candidate, visArg, true, true, true, true);
+            }
+            static EnemyLosCacheEntry cache[256];
+            const float now = world().timeSeconds;
+            const uintptr_t h = (reinterpret_cast<uintptr_t>(self) >> 4) * 2654435761u
+                              ^ (reinterpret_cast<uintptr_t>(candidate) >> 4) * 2246822519u;
+            EnemyLosCacheEntry& e = cache[h & 255u];
+            const Vector selfLoc = actor::Location(self);
+            const Vector candLoc = actor::Location(candidate);
+            if (e.viewer == self && e.target == candidate
+                && now >= e.timeStamp && (now - e.timeStamp) < 0.10f
+                && (selfLoc - e.viewerLoc).sizeSquared() < 32.0f * 32.0f
+                && (candLoc - e.targetLoc).sizeSquared() < 32.0f * 32.0f) {
+                return e.visibility;
+            }
+            float vis = aiCanSee(self, candidate, 1.0f, true, true, true, true);
+            e.viewer = self;
+            e.target = candidate;
+            e.viewerLoc = selfLoc;
+            e.targetLoc = candLoc;
+            e.timeStamp = now;
+            e.visibility = vis;
+            return vis;
+        }
+
         // =========================================================================
         // 1. DeusEx.ScriptedPawn.CheckEnemyPresence (script=897, props=20)
         // =========================================================================
@@ -260,7 +351,6 @@ namespace dx {
                     size_t slot = (cycleIdx >= 0 && static_cast<size_t>(cycleIdx) < total) ? static_cast<size_t>(cycleIdx) : 0;
                     size_t scanned = 0;
 
-                    static const Name nameComputeVis("ComputeActorVisibility");
                     static const Name nameIncreaseAgit("IncreaseAgitation");
 
                     while (pawns && scanned < total) {
@@ -288,8 +378,7 @@ namespace dx {
                             if ((bPlayer && bCheckPlayer) || (!bPlayer && bCheckOther)) {
                                 float visibility = 0.0f;
                                 if (canPossiblySee(self, candidate)) {
-                                    float visArg = callFloatObj(self, nameComputeVis, candidate);
-                                    visibility = aiCanSee(self, candidate, visArg, true, true, true, true);
+                                    visibility = cachedEnemyVisibility(self, candidate, bPlayer);
                                 }
                                 if (visibility > 0.0f) {
                                     if (bPotentialEnemy) {
@@ -341,11 +430,10 @@ namespace dx {
             }
 
             static const Name nameSeeking("Seeking");
-            static const Name nameUpdateReaction("UpdateReactionLevel");
             bool bAlert = (scriptedpawn::EnemyReadiness(self) > 0.0f)
                 || (vm::stateName(self) == nameSeeking)
                 || (scriptedpawn::bDistressed(self) != 0);
-            vm::Call(self, nameUpdateReaction).b(bAlert).f(deltaSeconds).run();
+            updateReactionLevelNative(self, bAlert, deltaSeconds);
 
             if (!bValid) {
                 scriptedpawn::CycleCumulative(self) = 0.0f;
@@ -401,7 +489,6 @@ namespace dx {
                 carcassClass = objects::findClass("DeusEx.DeusExCarcass");
             }
             static const Name nameGetCarcassData("GetCarcassData");
-            static const Name nameComputeVis("ComputeActorVisibility");
 
             auto callGetCarcassData = [&](UObject* target) -> bool {
                 vm::Call c(self, nameGetCarcassData);
@@ -442,7 +529,7 @@ namespace dx {
                     continue;
                 }
                 if (canPossiblySee(self, body)) {
-                    float visArg = callFloatObj(self, nameComputeVis, body);
+                    float visArg = computeActorVisibilityNative(self, body);
                     float visibility = aiCanSee(self, body, visArg, true, true, true, true);
                     if (visibility > 0.0f) {
                         carcass = body;
@@ -456,7 +543,7 @@ namespace dx {
                 if (player) {
                     if ((actor::Location(player) - actor::Location(self)).sizeSquared() < maxCarcassDistSq) {
                         if (callGetCarcassData(player) && canPossiblySee(self, player)) {
-                            float visArg = callFloatObj(self, nameComputeVis, player);
+                            float visArg = computeActorVisibilityNative(self, player);
                             float visibility = aiCanSee(self, player, visArg, true, true, true, true);
                             if (visibility > 0.0f) {
                                 carcass = player;
@@ -1469,17 +1556,20 @@ namespace dx {
                 layoutInit = true;
             }
 
-            // If bAvoidHarm is enabled and there is an active projectile in the map, delegate to bytecode
-            // so GetProjectileList / IsLocationDangerous run with 100% exact struct layout.
+            // If bAvoidHarm is enabled and there is a nearby active projectile (<800 units),
+            // delegate to bytecode so GetProjectileList / IsLocationDangerous run with exact layout.
             const bool bAvoidHarm = offBAvoidHarm && (*reinterpret_cast<const uint32_t*>(self->data + offBAvoidHarm) != 0);
             if (bAvoidHarm && projClass) {
                 auto projs = engine::cachedActorsOfClass(projClass);
                 if (projs && !projs->empty()) {
+                    const Vector selfLoc = actor::Location(self);
                     for (UObject* pr : *projs) {
                         if (pr && !pr->destroyed && pr->data) {
-                            frame.code = frame.node->script.data();
-                            vm::execute(frame);
-                            return;
+                            if ((actor::Location(pr) - selfLoc).sizeSquared() < 800.0f * 800.0f) {
+                                frame.code = frame.node->script.data();
+                                vm::execute(frame);
+                                return;
+                            }
                         }
                     }
                 }
@@ -2116,6 +2206,635 @@ namespace dx {
 
             lastHitActor = hitActor;
         }
+
+        // =========================================================================
+        // 18. DeusEx.ScriptedPawn.UpdateReactionLevel (script=179, props=3)
+        // =========================================================================
+        void aotScriptedPawnUpdateReactionLevel(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offRise = 0;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offRise = fn->params[0]->offset;
+                offDelta = fn->params[1]->offset;
+                layoutInit = true;
+            }
+            const bool bRise = *reinterpret_cast<const uint32_t*>(locals + offRise) != 0;
+            const float deltaSeconds = *reinterpret_cast<const float*>(locals + offDelta);
+            updateReactionLevelNative(self, bRise, deltaSeconds);
+        }
+
+        // =========================================================================
+        // 19. DeusEx.ScriptedPawn.ComputeActorVisibility (script=69, props=3)
+        // =========================================================================
+        void aotScriptedPawnComputeActorVisibility(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offSeeActor = 0;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offSeeActor = fn->params[0]->offset;
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+            UObject* seeActor = *reinterpret_cast<UObject**>(locals + offSeeActor);
+            *reinterpret_cast<float*>(locals + offReturn) = computeActorVisibilityNative(self, seeActor);
+        }
+
+        // =========================================================================
+        // 20. DeusEx.DeusExWeapon.CalculateAccuracy (script=901, props=13)
+        // =========================================================================
+        void aotDeusExWeaponCalculateAccuracy(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offReturn = 0;
+            static size_t offWepBaseAcc = 0;
+            static size_t offStandingTimer = 0;
+            static size_t offMinWeaponAcc = 0;
+            static size_t offSpBaseAcc = 0;
+            static size_t offHealthArmRight = 0;
+            static size_t offHealthArmLeft = 0;
+            static size_t offHealthHead = 0;
+            static size_t offNetMode = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offReturn = fn->returnParm->offset;
+                UClass* wepCls = objects::findClass("DeusEx.DeusExWeapon");
+                UClass* spCls = engineClasses().scriptedPawn;
+                UClass* dxPawnCls = objects::findClass("DeusEx.DeusExPawn");
+                UClass* liCls = engineClasses().levelInfo;
+                offWepBaseAcc = propOffsetOrZero(wepCls ? wepCls : self->cls, "BaseAccuracy");
+                offStandingTimer = propOffsetOrZero(wepCls ? wepCls : self->cls, "standingTimer");
+                offMinWeaponAcc = propOffsetOrZero(wepCls ? wepCls : self->cls, "MinWeaponAcc");
+                offSpBaseAcc = propOffsetOrZero(spCls, "BaseAccuracy");
+                offHealthArmRight = propOffsetOrZero(dxPawnCls, "HealthArmRight");
+                offHealthArmLeft = propOffsetOrZero(dxPawnCls, "HealthArmLeft");
+                offHealthHead = propOffsetOrZero(dxPawnCls, "HealthHead");
+                offNetMode = propOffsetOrZero(liCls, "NetMode");
+                layoutInit = true;
+            }
+
+            float accuracy = offWepBaseAcc ? *reinterpret_cast<const float*>(self->data + offWepBaseAcc) : 0.0f;
+            float weapSkill = 0.0f;
+            UObject* owner = actor::Owner(self);
+            UObject* player = dynCast(owner, engineClasses().deusExPlayer);
+            UObject* spOwner = player ? nullptr : dynCast(owner, engineClasses().scriptedPawn);
+
+            int32_t healthArmRight = 0, healthArmLeft = 0, healthHead = 0;
+            int32_t bestArmRight = 0, bestArmLeft = 0, bestHead = 0;
+            bool checkit = false;
+
+            if (player && player->data) {
+                static const Name nameGetWeaponSkill("GetWeaponSkill");
+                weapSkill = callFloat0(self, nameGetWeaponSkill);
+                accuracy += weapSkill;
+                if (offHealthArmRight) {
+                    healthArmRight = *reinterpret_cast<const int32_t*>(player->data + offHealthArmRight);
+                    bestArmRight = (player->cls && player->cls->defaultObject && player->cls->defaultObject->data)
+                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offHealthArmRight) : 100;
+                }
+                if (offHealthArmLeft) {
+                    healthArmLeft = *reinterpret_cast<const int32_t*>(player->data + offHealthArmLeft);
+                    bestArmLeft = (player->cls && player->cls->defaultObject && player->cls->defaultObject->data)
+                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offHealthArmLeft) : 100;
+                }
+                if (offHealthHead) {
+                    healthHead = *reinterpret_cast<const int32_t*>(player->data + offHealthHead);
+                    bestHead = (player->cls && player->cls->defaultObject && player->cls->defaultObject->data)
+                        ? *reinterpret_cast<const int32_t*>(player->cls->defaultObject->data + offHealthHead) : 100;
+                }
+                checkit = true;
+            } else if (spOwner && spOwner->data) {
+                if (offSpBaseAcc) {
+                    accuracy += *reinterpret_cast<const float*>(spOwner->data + offSpBaseAcc);
+                }
+                if (offHealthArmRight) {
+                    healthArmRight = *reinterpret_cast<const int32_t*>(spOwner->data + offHealthArmRight);
+                    bestArmRight = (spOwner->cls && spOwner->cls->defaultObject && spOwner->cls->defaultObject->data)
+                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offHealthArmRight) : 100;
+                }
+                if (offHealthArmLeft) {
+                    healthArmLeft = *reinterpret_cast<const int32_t*>(spOwner->data + offHealthArmLeft);
+                    bestArmLeft = (spOwner->cls && spOwner->cls->defaultObject && spOwner->cls->defaultObject->data)
+                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offHealthArmLeft) : 100;
+                }
+                if (offHealthHead) {
+                    healthHead = *reinterpret_cast<const int32_t*>(spOwner->data + offHealthHead);
+                    bestHead = (spOwner->cls && spOwner->cls->defaultObject && spOwner->cls->defaultObject->data)
+                        ? *reinterpret_cast<const int32_t*>(spOwner->cls->defaultObject->data + offHealthHead) : 100;
+                }
+                checkit = true;
+            }
+
+            UObject* level = actor::Level(self);
+            const uint8_t netMode = (level && level->data && offNetMode) ? level->data[offNetMode] : 0;
+            if (netMode != 0) {
+                checkit = false;
+            }
+
+            if (checkit) {
+                if (healthArmRight < 1) {
+                    accuracy += 0.5f;
+                } else if (static_cast<float>(healthArmRight) < static_cast<float>(bestArmRight) * 0.34f) {
+                    accuracy += 0.2f;
+                } else if (static_cast<float>(healthArmRight) < static_cast<float>(bestArmRight) * 0.67f) {
+                    accuracy += 0.1f;
+                }
+
+                if (healthArmLeft < 1) {
+                    accuracy += 0.5f;
+                } else if (static_cast<float>(healthArmLeft) < static_cast<float>(bestArmLeft) * 0.34f) {
+                    accuracy += 0.2f;
+                } else if (static_cast<float>(healthArmLeft) < static_cast<float>(bestArmLeft) * 0.67f) {
+                    accuracy += 0.1f;
+                }
+
+                if (static_cast<float>(healthHead) < static_cast<float>(bestHead) * 0.67f) {
+                    accuracy += 0.1f;
+                }
+            }
+
+            if (player) {
+                const float tempacc = accuracy;
+                const float standingTimer = offStandingTimer ? *reinterpret_cast<const float*>(self->data + offStandingTimer) : 0.0f;
+                if (standingTimer > 0.0f) {
+                    const int32_t divInt = std::max(static_cast<int32_t>(15.0f + 29.0f * weapSkill), 0);
+                    const float div = static_cast<float>(divInt);
+                    if (div > 0.0f) {
+                        accuracy -= std::clamp(standingTimer / div, 0.0f, 0.6f);
+                    }
+                    if (accuracy < 0.1f && tempacc > 0.1f) {
+                        accuracy = 0.1f;
+                    }
+                }
+            }
+
+            if (accuracy < 0.0f) {
+                accuracy = 0.0f;
+            }
+            if (netMode != 0 && offMinWeaponAcc) {
+                const float minAcc = *reinterpret_cast<const float*>(self->data + offMinWeaponAcc);
+                if (accuracy < minAcc) {
+                    accuracy = minAcc;
+                }
+            }
+
+            *reinterpret_cast<float*>(locals + offReturn) = accuracy;
+        }
+
+        // =========================================================================
+        // 21. DeusEx.DeusExPlayer.CanStartConversation (script=230, props=1)
+        // =========================================================================
+        bool canStartConversationNative(UObject* self)
+        {
+            static bool offInit = false;
+            static size_t offConPlay = 0;
+            static size_t offBForceDuck = 0;
+            static size_t offHealthLegLeft = 0;
+            static size_t offHealthLegRight = 0;
+            static size_t offRootWindow = 0;
+            static size_t offConPlayCon = 0;
+            static size_t offConFirstPerson = 0;
+            static size_t offPlayersOnly = 0;
+            static UClass* clsRootWin = nullptr;
+            if (__builtin_expect(!offInit, 0)) {
+                UClass* plCls = engineClasses().deusExPlayer ? engineClasses().deusExPlayer : self->cls;
+                UClass* conPlayCls = objects::findClass("DeusEx.ConPlay");
+                UClass* conCls = objects::findClass("ConSys.Conversation");
+                clsRootWin = objects::findClass("DeusEx.DeusExRootWindow");
+                offConPlay = propOffsetOrZero(plCls, "ConPlay");
+                offBForceDuck = propOffsetOrZero(plCls, "bForceDuck");
+                offHealthLegLeft = propOffsetOrZero(plCls, "HealthLegLeft");
+                offHealthLegRight = propOffsetOrZero(plCls, "HealthLegRight");
+                offRootWindow = propOffsetOrZero(plCls, "RootWindow");
+                offConPlayCon = propOffsetOrZero(conPlayCls, "con");
+                offConFirstPerson = propOffsetOrZero(conCls, "bFirstPerson");
+                offPlayersOnly = propOffsetOrZero(engineClasses().levelInfo, "bPlayersOnly");
+                offInit = true;
+            }
+
+            UObject* conPlay = offConPlay ? *reinterpret_cast<UObject**>(self->data + offConPlay) : nullptr;
+            if (conPlay && conPlay->data) {
+                static const Name nameCanInterrupt("CanInterrupt");
+                if (!callBool0(conPlay, nameCanInterrupt)) {
+                    return false;
+                }
+                UObject* activeCon = offConPlayCon ? *reinterpret_cast<UObject**>(conPlay->data + offConPlayCon) : nullptr;
+                const bool bFirstPerson = (activeCon && activeCon->data && offConFirstPerson)
+                    ? (*reinterpret_cast<const uint32_t*>(activeCon->data + offConFirstPerson) != 0)
+                    : false;
+                if (!bFirstPerson) {
+                    return false;
+                }
+            }
+
+            const bool bForceDuck = offBForceDuck && (*reinterpret_cast<const uint32_t*>(self->data + offBForceDuck) != 0);
+            if (bForceDuck) {
+                const int32_t legL = offHealthLegLeft ? *reinterpret_cast<const int32_t*>(self->data + offHealthLegLeft) : 0;
+                const int32_t legR = offHealthLegRight ? *reinterpret_cast<const int32_t*>(self->data + offHealthLegRight) : 0;
+                if (legL > 0 || legR > 0) {
+                    return false;
+                }
+            }
+
+            static const Name nameDying("Dying");
+            static const Name namePlayerSwimming("PlayerSwimming");
+            static const Name nameCheatFlying("CheatFlying");
+            const Name curState = vm::stateName(self);
+            if (curState == nameDying || curState == namePlayerSwimming || curState == nameCheatFlying) {
+                return false;
+            }
+            if (actor::Physics(self) == PHYS_Falling) {
+                return false;
+            }
+            UObject* level = actor::Level(self);
+            if (level && level->data && offPlayersOnly && (*reinterpret_cast<const uint32_t*>(level->data + offPlayersOnly) != 0)) {
+                return false;
+            }
+            UObject* root = offRootWindow ? dynCast(*reinterpret_cast<UObject**>(self->data + offRootWindow), clsRootWin) : nullptr;
+            if (!root) {
+                return false;
+            }
+            static const Name nameCanStartConv("CanStartConversation");
+            if (!callBool0(root, nameCanStartConv)) {
+                return false;
+            }
+            return true;
+        }
+
+        void aotDeusExPlayerCanStartConversation(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offReturn = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offReturn = fn->returnParm->offset;
+                layoutInit = true;
+            }
+            *reinterpret_cast<uint32_t*>(locals + offReturn) = canStartConversationNative(self) ? 1u : 0u;
+        }
+
+        // =========================================================================
+        // 22. DeusEx.DeusExPlayer.StartConversation (script=1205, props=7)
+        //     Fast-path the 99.9% early-out checks; fall back to VM when a
+        //     conversation actually starts.
+        // =========================================================================
+        void aotDeusExPlayerStartConversation(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool layoutInit = false;
+            static size_t offInvokeActor = 0;
+            static size_t offInvokeMethod = 0;
+            static size_t offCon = 0;
+            static size_t offBForcePlay = 0;
+            static size_t offReturn = 0;
+            static size_t offConListItems = 0;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offInvokeActor = fn->params[0]->offset;
+                offInvokeMethod = fn->params[1]->offset;
+                offCon = fn->params[2]->offset;
+                offBForcePlay = fn->params[4]->offset;
+                offReturn = fn->returnParm->offset;
+                offConListItems = propOffsetOrZero(engineClasses().actor, "ConListItems");
+                layoutInit = true;
+            }
+
+            UObject* invokeActor = *reinterpret_cast<UObject**>(locals + offInvokeActor);
+            const uint8_t invokeMethod = locals[offInvokeMethod];
+            UObject* con = *reinterpret_cast<UObject**>(locals + offCon);
+            const bool bForcePlay = *reinterpret_cast<const uint32_t*>(locals + offBForcePlay) != 0;
+
+            if (!bForcePlay) {
+                UObject* conList = (invokeActor && invokeActor->data && offConListItems)
+                    ? *reinterpret_cast<UObject**>(invokeActor->data + offConListItems)
+                    : nullptr;
+                if (!conList || !canStartConversationNative(self)) {
+                    *reinterpret_cast<uint32_t*>(locals + offReturn) = 0u;
+                    return;
+                }
+                UObject* sp = dynCast(invokeActor, engineClasses().scriptedPawn);
+                if (sp) {
+                    static const Name nameCanConverse("CanConverse");
+                    if (!callBool0(sp, nameCanConverse)) {
+                        *reinterpret_cast<uint32_t*>(locals + offReturn) = 0u;
+                        return;
+                    }
+                }
+            }
+
+            if (!con) {
+                static const Name nameGetActiveCon("GetActiveConversation");
+                vm::Call c(self, nameGetActiveCon);
+                c.obj(invokeActor).byte(invokeMethod).run();
+                if (uint8_t* rv = c.returnValue()) {
+                    con = *reinterpret_cast<UObject**>(rv);
+                }
+                if (!con) {
+                    *reinterpret_cast<uint32_t*>(locals + offReturn) = 0u;
+                    return;
+                }
+            }
+
+            // A real conversation is starting — delegate to bytecode for full setup/state transitions.
+            frame.code = frame.node->script.data();
+            vm::execute(frame);
+        }
+
+        // =========================================================================
+        // 23. DeusEx.LaserEmitter.CalcTrace (script=756, props=11)
+        // =========================================================================
+        void aotLaserEmitterCalcTrace(UObject* self, uint8_t* /*locals*/, Frame& /*frame*/)
+        {
+            static bool layoutInit = false;
+            static size_t offHitActor = 0;
+            static size_t offRenderInterface = 0;
+            static size_t offSpot = 0;
+            static size_t offBBlueBeam = 0;
+            static UClass* clsLaserIterator = nullptr;
+            static UClass* clsLaserSpot = nullptr;
+            static UClass* clsMover = nullptr;
+            static UObject* blueSpotTex = nullptr;
+            if (__builtin_expect(!layoutInit, 0)) {
+                UClass* leCls = self->cls;
+                offHitActor = propOffsetOrZero(leCls, "HitActor");
+                offRenderInterface = propOffsetOrZero(leCls, "RenderInterface");
+                offSpot = propOffsetOrZero(leCls, "spot");
+                offBBlueBeam = propOffsetOrZero(leCls, "bBlueBeam");
+                clsLaserIterator = objects::findClass("DeusEx.LaserIterator");
+                clsLaserSpot = objects::findClass("DeusEx.LaserSpot");
+                clsMover = objects::findClass("Engine.Mover");
+                blueSpotTex = objects::loadObject("Effects.Laser.LaserSpot2", nullptr);
+                layoutInit = true;
+            }
+
+            Vector startTrace = actor::Location(self);
+            Vector endTrace = startTrace + rotationAxes(actor::Rotation(self)).xAxis * 5000.0f;
+            if (offHitActor) {
+                *reinterpret_cast<UObject**>(self->data + offHitActor) = nullptr;
+            }
+
+            UObject* level = actor::Level(self);
+            UObject* renderIf = offRenderInterface ? dynCast(*reinterpret_cast<UObject**>(self->data + offRenderInterface), clsLaserIterator) : nullptr;
+            UObject** spots = offSpot ? reinterpret_cast<UObject**>(self->data + offSpot) : nullptr;
+            const bool bBlueBeam = offBBlueBeam && (*reinterpret_cast<const uint32_t*>(self->data + offBBlueBeam) != 0);
+
+            static const Name nameAddBeam("AddBeam");
+            static const Name nameDeleteBeam("DeleteBeam");
+            static const Name nameSetLocation("SetLocation");
+            static const Name nameSetRotation("SetRotation");
+
+            Vector reflection {};
+            for (int32_t i = 0; i < 2; i++) {
+                Vector hitLocation {};
+                Vector hitNormal {};
+                int32_t texFlags = 0;
+
+                if (World::current) {
+                    auto hits = world().multiLineCheck(startTrace, endTrace, Vector {}, nullptr, TRACE_AllColliding);
+                    for (const CheckResult& hit : hits) {
+                        UObject* target = hit.actor;
+                        if (!target || !target->data) {
+                            continue;
+                        }
+                        hitLocation = hit.location;
+                        hitNormal = hit.normal;
+                        texFlags = 0;
+                        UModel* model = target->isA(engineClasses().levelInfo)
+                            ? (world().level ? world().level->model : nullptr)
+                            : cast<UModel>(actor::Brush(target));
+                        if (hit.item >= 0 && model && static_cast<size_t>(hit.item) < model->nodes.size()) {
+                            int32_t surf = model->nodes[static_cast<size_t>(hit.item)].surf;
+                            if (surf >= 0 && static_cast<size_t>(surf) < model->surfs.size()) {
+                                texFlags = static_cast<int32_t>(model->surfs[static_cast<size_t>(surf)].polyFlags);
+                            }
+                        }
+
+                        if (actor::DrawType(target) == 0 || actor::bHidden(target)) {
+                            continue;
+                        }
+                        if (target == level || (clsMover && target->isA(clsMover))) {
+                            break;
+                        }
+                        if (offHitActor) {
+                            *reinterpret_cast<UObject**>(self->data + offHitActor) = target;
+                        }
+                        break;
+                    }
+                }
+
+                if (renderIf) {
+                    if (i == 0) {
+                        const Vector loc = actor::Location(self);
+                        vm::Call(renderIf, nameAddBeam)
+                            .i(i)
+                            .v(loc)
+                            .r(actor::Rotation(self))
+                            .f((loc - hitLocation).size())
+                            .run();
+                    } else {
+                        vm::Call(renderIf, nameAddBeam)
+                            .i(i)
+                            .v(startTrace - hitNormal)
+                            .r(vectorRotation(reflection))
+                            .f(((startTrace - hitLocation) - hitNormal).size())
+                            .run();
+                    }
+                }
+
+                if (spots) {
+                    if (!spots[i]) {
+                        if (World::current && clsLaserSpot) {
+                            spots[i] = world().spawn(clsLaserSpot, self, Name(), hitLocation, vectorRotation(hitNormal), nullptr, false);
+                            if (bBlueBeam && spots[i] && blueSpotTex) {
+                                actor::Skin(spots[i]) = blueSpotTex;
+                            }
+                        }
+                    } else {
+                        vm::Call(spots[i], nameSetLocation).v(hitLocation).run();
+                        vm::Call(spots[i], nameSetRotation).r(vectorRotation(hitNormal)).run();
+                    }
+                }
+
+                if ((texFlags & 0x08000000) == 0) {
+                    if (i < 1) {
+                        do {
+                            i++;
+                            if (spots && spots[i]) {
+                                if (World::current) {
+                                    world().destroy(spots[i]);
+                                }
+                                spots[i] = nullptr;
+                            }
+                            if (renderIf) {
+                                vm::Call(renderIf, nameDeleteBeam).i(i).run();
+                            }
+                        } while (i < 1);
+                    }
+                    return;
+                }
+
+                Vector dir = hitLocation - startTrace;
+                float dirLen = dir.size();
+                if (dirLen > 1e-6f) {
+                    dir = dir * (1.0f / dirLen);
+                }
+                reflection = dir - hitNormal * (2.0f * dir.dot(hitNormal));
+                startTrace = hitLocation + hitNormal;
+                endTrace = reflection * 10000.0f;
+            }
+        }
+
+        // =========================================================================
+        // 24. DeusEx.ScriptedPawn.PlayFootStep (script=1398, props=15)
+        // =========================================================================
+        void aotScriptedPawnPlayFootStep(UObject* self, uint8_t* /*locals*/, Frame& /*frame*/)
+        {
+            static bool init = false;
+            static size_t offWalkSound = 0;
+            static size_t offFootRegion = 0;
+            static size_t offRegionZone = 0;
+            static size_t offWaterZone = 0;
+            static UObject* waterStep[3] = {};
+            static UObject* carpetStep[4] = {};
+            static UObject* grassStep[4] = {};
+            static UObject* metalStep[4] = {};
+            static UObject* tileStep[4] = {};
+            static UObject* woodStep[4] = {};
+            static UObject* stoneStep[4] = {};
+            if (__builtin_expect(!init, 0)) {
+                UClass* spCls = engineClasses().scriptedPawn ? engineClasses().scriptedPawn : self->cls;
+                UClass* pawnCls = engineClasses().pawn;
+                offWalkSound = propOffsetOrZero(spCls, "WalkSound");
+                if (pawnCls) {
+                    if (UProperty* p = pawnCls->findProperty(Name("FootRegion"))) {
+                        offFootRegion = p->offset;
+                        if (p->structType) {
+                            if (UProperty* zp = p->structType->findProperty(Name("Zone"))) {
+                                offRegionZone = zp->offset;
+                            }
+                        }
+                    }
+                }
+                if (UClass* ziCls = objects::findClass("Engine.ZoneInfo")) {
+                    offWaterZone = propOffsetOrZero(ziCls, "bWaterZone");
+                }
+                waterStep[0] = objects::loadObject("DeusExSounds.Player.WaterStep1", nullptr);
+                waterStep[1] = objects::loadObject("DeusExSounds.Player.WaterStep2", nullptr);
+                waterStep[2] = objects::loadObject("DeusExSounds.Player.WaterStep3", nullptr);
+                carpetStep[0] = objects::loadObject("DeusExSounds.Player.CarpetStep1", nullptr);
+                carpetStep[1] = objects::loadObject("DeusExSounds.Player.CarpetStep2", nullptr);
+                carpetStep[2] = objects::loadObject("DeusExSounds.Player.CarpetStep3", nullptr);
+                carpetStep[3] = objects::loadObject("DeusExSounds.Player.CarpetStep4", nullptr);
+                grassStep[0] = objects::loadObject("DeusExSounds.Player.GrassStep1", nullptr);
+                grassStep[1] = objects::loadObject("DeusExSounds.Player.GrassStep2", nullptr);
+                grassStep[2] = objects::loadObject("DeusExSounds.Player.GrassStep3", nullptr);
+                grassStep[3] = objects::loadObject("DeusExSounds.Player.GrassStep4", nullptr);
+                metalStep[0] = objects::loadObject("DeusExSounds.Player.MetalStep1", nullptr);
+                metalStep[1] = objects::loadObject("DeusExSounds.Player.MetalStep2", nullptr);
+                metalStep[2] = objects::loadObject("DeusExSounds.Player.MetalStep3", nullptr);
+                metalStep[3] = objects::loadObject("DeusExSounds.Player.MetalStep4", nullptr);
+                tileStep[0] = objects::loadObject("DeusExSounds.Player.TileStep1", nullptr);
+                tileStep[1] = objects::loadObject("DeusExSounds.Player.TileStep2", nullptr);
+                tileStep[2] = objects::loadObject("DeusExSounds.Player.TileStep3", nullptr);
+                tileStep[3] = objects::loadObject("DeusExSounds.Player.TileStep4", nullptr);
+                woodStep[0] = objects::loadObject("DeusExSounds.Player.WoodStep1", nullptr);
+                woodStep[1] = objects::loadObject("DeusExSounds.Player.WoodStep2", nullptr);
+                woodStep[2] = objects::loadObject("DeusExSounds.Player.WoodStep3", nullptr);
+                woodStep[3] = objects::loadObject("DeusExSounds.Player.WoodStep4", nullptr);
+                stoneStep[0] = objects::loadObject("DeusExSounds.Player.StoneStep1", nullptr);
+                stoneStep[1] = objects::loadObject("DeusExSounds.Player.StoneStep2", nullptr);
+                stoneStep[2] = objects::loadObject("DeusExSounds.Player.StoneStep3", nullptr);
+                stoneStep[3] = objects::loadObject("DeusExSounds.Player.StoneStep4", nullptr);
+                init = true;
+            }
+
+            const float rnd = fastRand01();
+            static const Name nameGetFloorMat("GetFloorMaterial");
+            Name mat;
+            {
+                vm::Call c(self, nameGetFloorMat);
+                c.run();
+                if (uint8_t* rv = c.returnValue()) {
+                    mat = *reinterpret_cast<Name*>(rv);
+                }
+            }
+            float volumeMultiplier = 1.0f;
+            UObject* walkSound = offWalkSound ? *reinterpret_cast<UObject**>(self->data + offWalkSound) : nullptr;
+            UObject* stepSound = nullptr;
+
+            if (!walkSound) {
+                UObject* footZone = offFootRegion ? *reinterpret_cast<UObject**>(self->data + offFootRegion + offRegionZone) : nullptr;
+                const bool bWater = (footZone && footZone->data && offWaterZone)
+                    && (*reinterpret_cast<const uint32_t*>(footZone->data + offWaterZone) != 0);
+                if (bWater) {
+                    stepSound = (rnd < 0.33f) ? waterStep[0] : ((rnd < 0.66f) ? waterStep[1] : waterStep[2]);
+                } else {
+                    static const Name nTextile("Textile"), nPaper("Paper");
+                    static const Name nFoliage("Foliage"), nEarth("Earth");
+                    static const Name nMetal("Metal"), nLadder("Ladder");
+                    static const Name nCeramic("Ceramic"), nGlass("Glass"), nTiles("Tiles");
+                    static const Name nWood("Wood");
+                    const int idx = (rnd < 0.25f) ? 0 : ((rnd < 0.50f) ? 1 : ((rnd < 0.75f) ? 2 : 3));
+                    if (mat == nTextile || mat == nPaper) {
+                        volumeMultiplier = 0.7f;
+                        stepSound = carpetStep[idx];
+                    } else if (mat == nFoliage || mat == nEarth) {
+                        volumeMultiplier = 0.6f;
+                        stepSound = grassStep[idx];
+                    } else if (mat == nMetal || mat == nLadder) {
+                        volumeMultiplier = 1.0f;
+                        stepSound = metalStep[idx];
+                    } else if (mat == nCeramic || mat == nGlass || mat == nTiles) {
+                        volumeMultiplier = 0.7f;
+                        stepSound = tileStep[idx];
+                    } else if (mat == nWood) {
+                        volumeMultiplier = 0.7f;
+                        stepSound = woodStep[idx];
+                    } else {
+                        volumeMultiplier = 0.7f;
+                        stepSound = stoneStep[idx];
+                    }
+                }
+            } else {
+                stepSound = walkSound;
+            }
+
+            const float mass = actor::Mass(self);
+            const float massFactor = mass / 150.0f;
+            float volume = massFactor * 1.5f;
+            float range = std::clamp(768.0f * volume, 0.01f, 2048.0f);
+            float pitch = std::clamp(volume + 0.5f, 1.0f, 1.5f);
+            volume = 1.0f;
+
+            if (stepSound) {
+                static const Name namePlaySound("PlaySound");
+                vm::Call(self, namePlaySound).obj(stepSound).byte(3).f(volume).skip().f(range).f(pitch).run();
+            }
+            static const Name nameAISendEvent("AISendEvent");
+            static const Name nameLoudNoise("LoudNoise");
+            vm::Call(self, nameAISendEvent).n(nameLoudNoise).byte(1).f(volume * volumeMultiplier).f(range * volumeMultiplier).run();
+
+            if (mass > 400.0f) {
+                UObject* dxPlayer = dynCast(getPlayerPawn(), engineClasses().deusExPlayer);
+                if (dxPlayer) {
+                    const float playerDist = actor::DistanceFromPlayer(self);
+                    const float shakeRadius = std::clamp((mass - 400.0f) / 600.0f, 0.0f, 1.0f) * (range * 0.5f);
+                    float shakeMag = std::clamp((mass - 400.0f) / 1600.0f, 0.0f, 1.0f);
+                    if (shakeRadius > 0.0f) {
+                        shakeMag *= std::clamp(1.0f - (playerDist / shakeRadius), 0.0f, 1.0f);
+                    } else {
+                        shakeMag = 0.0f;
+                    }
+                    if (shakeMag > 0.0f) {
+                        static const Name nameJoltView("JoltView");
+                        vm::Call(dxPlayer, nameJoltView).f(shakeMag).run();
+                    }
+                }
+            }
+        }
     }
 
     namespace deusex {
@@ -2141,6 +2860,13 @@ namespace dx {
             // Phase 3
             vm::registerAot("DeusEx.ScriptedPawn.AICanShoot", 1177, 24, aotScriptedPawnAICanShoot);
             vm::registerAot("DeusEx.ScriptedPawn.Attacking.PickDestination", 508, 9, aotScriptedPawnAttackingPickDestination);
+            vm::registerAot("DeusEx.ScriptedPawn.UpdateReactionLevel", 179, 3, aotScriptedPawnUpdateReactionLevel);
+            vm::registerAot("DeusEx.ScriptedPawn.ComputeActorVisibility", 69, 3, aotScriptedPawnComputeActorVisibility);
+            vm::registerAot("DeusEx.DeusExWeapon.CalculateAccuracy", 901, 13, aotDeusExWeaponCalculateAccuracy);
+            vm::registerAot("DeusEx.DeusExPlayer.CanStartConversation", 230, 1, aotDeusExPlayerCanStartConversation);
+            vm::registerAot("DeusEx.DeusExPlayer.StartConversation", 1205, 7, aotDeusExPlayerStartConversation);
+            vm::registerAot("DeusEx.LaserEmitter.CalcTrace", 756, 11, aotLaserEmitterCalcTrace);
+            vm::registerAot("DeusEx.ScriptedPawn.PlayFootStep", 1398, 15, aotScriptedPawnPlayFootStep);
         }
     }
 }
