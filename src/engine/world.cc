@@ -472,6 +472,7 @@ namespace dx {
     bool World::loadMap(const std::string& mapUrl)
     {
 #ifdef __vita__
+        uint64_t tMap0 = sceKernelGetProcessTimeWide();
         // Clear per-UClass, AllActors, and VM function caches across map transitions
         extern void clearVitaTickClassCache();
         extern void clearVitaAllActorsCache();
@@ -492,6 +493,9 @@ namespace dx {
         if (!linker) {
             linker = objects::loadPackage(Name(parsed.map));
         }
+#ifdef __vita__
+        uint64_t tMapPkg = sceKernelGetProcessTimeWide();
+#endif
         if (!linker) {
             std::fprintf(stderr, "map not found: %s\n", parsed.map.c_str());
             return false;
@@ -503,7 +507,13 @@ namespace dx {
         }
         level = cast<ULevel>(linker->object(levelRef));
         objects::ensureLoaded(level);
+#ifdef __vita__
+        uint64_t tMapLevel = sceKernelGetProcessTimeWide();
+#endif
         objects::flushLoads();
+#ifdef __vita__
+        uint64_t tMapFlush = sceKernelGetProcessTimeWide();
+#endif
         if (replaceTravelInfo) {
             level->travelInfo = arrivalTravelInfo;
         }
@@ -599,6 +609,9 @@ namespace dx {
             levelinfo::Game(levelInfo) = game;
         }
         gameInfo = game;
+#ifdef __vita__
+        uint64_t tMapPreBegin = sceKernelGetProcessTimeWide();
+#endif
 
         if (!levelinfo::bBegunPlay(levelInfo)) {
             levelinfo::bBegunPlay(levelInfo) = 1;
@@ -691,6 +704,23 @@ namespace dx {
         if (gameInfo) {
             vm::event(gameInfo, Name("DetailChange"));
         }
+#ifdef __vita__
+        {
+            uint64_t tMapEnd = sceKernelGetProcessTimeWide();
+            char mbuf[256];
+            int mn = std::snprintf(mbuf, sizeof(mbuf),
+                "[World::loadMap] %s (restored=%d): total=%.1fms (pkg=%.1fms, level=%.1fms, flush=%.1fms, setup=%.1fms, beginPlay=%.1fms, actors=%u)\n",
+                parsed.map.c_str(), restored ? 1 : 0,
+                static_cast<double>(tMapEnd - tMap0) * 0.001,
+                static_cast<double>(tMapPkg - tMap0) * 0.001,
+                static_cast<double>(tMapLevel - tMapPkg) * 0.001,
+                static_cast<double>(tMapFlush - tMapLevel) * 0.001,
+                static_cast<double>(tMapPreBegin - tMapFlush) * 0.001,
+                static_cast<double>(tMapEnd - tMapPreBegin) * 0.001,
+                static_cast<unsigned>(actors.size()));
+            vitaWorldLog(mbuf, std::min<int>(mn, static_cast<int>(sizeof(mbuf) - 1)));
+        }
+#endif
         runtimeStart = objects::all().size();
         if (netMode == NM_DedicatedServer || netMode == NM_ListenServer) {
             std::string section = config::system().get("Engine.Engine", "GameEngine").value_or("Engine.GameEngine");

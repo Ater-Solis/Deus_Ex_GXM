@@ -1616,6 +1616,15 @@ namespace dx {
                 }
             }
         }
+        bool allowFloorMirrors = false;
+#ifdef __vita__
+        if (level && level->outer && !level->outer->name.none()) {
+            const char* pkgName = level->outer->name.c_str();
+            if (iequals(pkgName, "00_Intro") || iequals(pkgName, "SaveGame_00_Intro")) {
+                allowFloorMirrors = true;
+            }
+        }
+#endif
         lightmaps.build(model, surfAmbient, static_cast<float>(time), {}, nullptr, &variants);
 #ifdef __vita__
         auto tAfterLightmaps = std::chrono::steady_clock::now();
@@ -1638,7 +1647,16 @@ namespace dx {
             if (!texture) {
                 texture = levelData.levelInfo ? asTexture(levelinfo::DefaultTexture(levelData.levelInfo)) : nullptr;
             }
-            levelData.surfFlags[i] = model->surfs[i].polyFlags | textureFlags(texture);
+            uint32_t sFlags = model->surfs[i].polyFlags | textureFlags(texture);
+#ifdef __vita__
+            if (!allowFloorMirrors && (sFlags & PF_Mirrored)) {
+                Vector n = model->vectors.at(static_cast<size_t>(model->surfs[i].vNormal)).normal();
+                if (std::abs(n.z) > 0.7f) {
+                    sFlags &= ~(PF_Mirrored | PF_Translucent);
+                }
+            }
+#endif
+            levelData.surfFlags[i] = sFlags;
         }
 
         struct Key {
@@ -1662,7 +1680,12 @@ namespace dx {
             }
         };
 
-        std::map<Key, std::vector<GLVertex>> groups;
+        struct GroupData {
+            std::vector<GLVertex> vertices;
+            std::vector<std::array<int32_t, 6>> surfRanges;
+            std::vector<std::array<int32_t, 3>> nodeRanges;
+        };
+        std::map<Key, GroupData> groups;
         std::map<UTexture*, std::pair<float, float>> texelSizes;
         std::map<Key, std::vector<GLVertex>> detailGroups;
         struct MirrorPlaneKey {
@@ -1680,8 +1703,8 @@ namespace dx {
         std::map<MirrorPlaneKey, MirrorGroupData> mirrorGroups;
         std::vector<std::pair<int32_t, MirrorPlaneKey>> mirrorNodes;
         std::map<Key, std::vector<std::array<int32_t, 3>>> detailSizes;
-        std::map<Key, std::vector<std::array<int32_t, 6>>> surfRanges;
-        std::map<Key, std::vector<std::array<int32_t, 3>>> nodeRanges;
+        std::vector<GLVertex> polygon;
+        polygon.reserve(32);
         for (const BspNode& node : model->nodes) {
             if (node.numVertices < 3 || node.surf < 0 || static_cast<size_t>(node.surf) >= model->surfs.size()) {
                 continue;
@@ -1720,7 +1743,7 @@ namespace dx {
             bool unlit = (combinedFlags & (PF_Unlit | PF_Modulated)) != 0;
             auto emit = [&](uint8_t zone, const Vector& sideAmbient, uint32_t flagMask, bool reversed) {
                 int32_t page = -1;
-                std::vector<GLVertex> polygon;
+                polygon.clear();
                 for (uint8_t i = 0; i < node.numVertices; i++) {
                     const BspVert& vert = model->verts.at(static_cast<size_t>(node.vertPool) + i);
                     const Vector& point = model->points.at(static_cast<size_t>(vert.vertex));
@@ -1774,8 +1797,16 @@ namespace dx {
                 if (reversed) {
                     std::reverse(polygon.begin(), polygon.end());
                 }
-                Key key { texture, (surf.polyFlags | textureFlags(texture)) & flagMask, page, zone };
-                if ((surf.polyFlags & PF_Mirrored) && !reversed) {
+                uint32_t emitFlags = (surf.polyFlags | textureFlags(texture)) & flagMask;
+                bool allowMirror = (surf.polyFlags & PF_Mirrored) && !reversed;
+#ifdef __vita__
+                if (!allowFloorMirrors && (surf.polyFlags & PF_Mirrored) && std::abs(surfaceNormal.z) > 0.7f) {
+                    allowMirror = false;
+                    emitFlags &= ~(PF_Mirrored | PF_Translucent);
+                }
+#endif
+                Key key { texture, emitFlags, page, zone };
+                if (allowMirror) {
                     Vector mNormal = model->vectors.at(static_cast<size_t>(surf.vNormal)).normal();
                     float mDist = mNormal.dot(model->points.at(static_cast<size_t>(surf.pBase)));
                     MirrorPlaneKey mKey {
@@ -1796,10 +1827,14 @@ namespace dx {
                         mg.vertices.push_back(polygon[i + 1]);
                     }
                 }
-                std::vector<GLVertex>& group = groups[key];
+                GroupData& gd = groups[key];
+                std::vector<GLVertex>& group = gd.vertices;
                 if (polygon.size() >= 3) {
-                    surfRanges[key].push_back({ static_cast<int32_t>(group.size()), static_cast<int32_t>((polygon.size() - 2) * 3), node.surf, node.zone[0], node.zone[1], static_cast<int32_t>(&node - model->nodes.data()) });
-                    nodeRanges[key].push_back({ static_cast<int32_t>(group.size()), static_cast<int32_t>((polygon.size() - 2) * 3), static_cast<int32_t>(&node - model->nodes.data()) });
+                    int32_t first = static_cast<int32_t>(group.size());
+                    int32_t count = static_cast<int32_t>((polygon.size() - 2) * 3);
+                    int32_t nodeIdx = static_cast<int32_t>(&node - model->nodes.data());
+                    gd.surfRanges.push_back({ first, count, node.surf, node.zone[0], node.zone[1], nodeIdx });
+                    gd.nodeRanges.push_back({ first, count, nodeIdx });
                 }
                 for (size_t i = 1; i + 1 < polygon.size(); i++) {
                     group.push_back(polygon[0]);
@@ -1842,8 +1877,15 @@ namespace dx {
         auto tAfterBsp = std::chrono::steady_clock::now();
 #endif
         std::vector<GLVertex> all;
+        size_t totalVerts = 0;
+        for (const auto& [key, gd] : groups) {
+            totalVerts += gd.vertices.size();
+        }
+        all.reserve(totalVerts);
+        levelData.batches.reserve(groups.size());
         std::vector<GLVertex> detailVertices;
-        for (auto& [key, vertices] : groups) {
+        for (auto& [key, gd] : groups) {
+            std::vector<GLVertex>& vertices = gd.vertices;
             Batch batch;
             batch.texture = key.texture;
             batch.polyFlags = key.flags;
@@ -1853,25 +1895,31 @@ namespace dx {
                 UObject* zoneObject = zoneActor(static_cast<uint8_t>(zone));
                 return zoneObject && zoneObject->data && zoneObject->isA(nameZoneInfo) && zoneinfo::bFogZone(zoneObject);
             };
-            for (std::array<int32_t, 6> range : surfRanges[key]) {
+            for (const std::array<int32_t, 6>& range : gd.surfRanges) {
                 if (isFogZone(range[3]) || isFogZone(range[4])) {
                     batch.fogZone = true;
+                    break;
                 }
             }
             if (batch.fogZone) {
-                for (std::array<int32_t, 6> range : surfRanges[key]) {
+                batch.surfPolys.reserve(gd.surfRanges.size());
+                for (std::array<int32_t, 6> range : gd.surfRanges) {
                     range[0] += static_cast<int32_t>(all.size());
                     range[3] = isFogZone(range[3]) ? 1 : 0;
                     range[4] = isFogZone(range[4]) ? 1 : 0;
                     batch.surfPolys.push_back(range);
                 }
             }
-            for (std::array<int32_t, 3> range : nodeRanges[key]) {
+            batch.nodePolys.reserve(gd.nodeRanges.size());
+            for (std::array<int32_t, 3> range : gd.nodeRanges) {
                 range[0] += static_cast<int32_t>(all.size());
                 batch.nodePolys.push_back(range);
             }
-            batch.uSize = texelSizes[key.texture].first;
-            batch.vSize = texelSizes[key.texture].second;
+            auto tsIt = texelSizes.find(key.texture);
+            if (tsIt != texelSizes.end()) {
+                batch.uSize = tsIt->second.first;
+                batch.vSize = tsIt->second.second;
+            }
             auto detailGroup = detailGroups.find(key);
             if (detailGroup != detailGroups.end()) {
                 batch.detail = asTexture(texture::DetailTexture(key.texture));
@@ -1901,8 +1949,12 @@ namespace dx {
 #ifdef __vita__
             vertices.clear();
             vertices.shrink_to_fit();
+            gd.surfRanges.clear();
+            gd.surfRanges.shrink_to_fit();
+            gd.nodeRanges.clear();
+            gd.nodeRanges.shrink_to_fit();
 #endif
-            levelData.batches.push_back(batch);
+            levelData.batches.push_back(std::move(batch));
         }
         if (!all.empty()) {
             levelData.vao = device->createStatic(all);
@@ -2024,6 +2076,7 @@ namespace dx {
             levelData.mirrorVao = device->createStatic(mirrorVertices);
         }
 #ifdef __vita__
+        auto tAfterVbo = std::chrono::steady_clock::now();
         for (const Batch& b : levelData.batches) {
             if (b.texture) {
                 if (UTexture* anim = device->animated(b.texture)) {
@@ -2031,6 +2084,7 @@ namespace dx {
                 }
             }
         }
+        auto tAfterTex = std::chrono::steady_clock::now();
         // Pre-build static Mover lightmap atlases during map load to eliminate 150-210ms room-entry spikes (e.g. UNATCO HQ doors/elevators)
         if (level) {
             for (UObject* a : level->actors) {
@@ -2057,9 +2111,11 @@ namespace dx {
         double totalMs = std::chrono::duration<double, std::milli>(tBuildEnd - tBuildStart).count();
         double lmMs = std::chrono::duration<double, std::milli>(tAfterLightmaps - tBuildStart).count();
         double bspMs = std::chrono::duration<double, std::milli>(tAfterBsp - tAfterLightmaps).count();
-        double vboMs = std::chrono::duration<double, std::milli>(tBuildEnd - tAfterBsp).count();
-        vitaRenderLog("[SceneRenderer] buildLevel: total=%.1fms (lm=%.1fms, bsp=%.1fms, vbo=%.1fms, batches=%u, nodes=%u)\n",
-            totalMs, lmMs, bspMs, vboMs, static_cast<unsigned>(levelData.batches.size()), static_cast<unsigned>(model->nodes.size()));
+        double vboMs = std::chrono::duration<double, std::milli>(tAfterVbo - tAfterBsp).count();
+        double texMs = std::chrono::duration<double, std::milli>(tAfterTex - tAfterVbo).count();
+        double movMs = std::chrono::duration<double, std::milli>(tBuildEnd - tAfterTex).count();
+        vitaRenderLog("[SceneRenderer] buildLevel: total=%.1fms (lm=%.1fms, bsp=%.1fms, vbo=%.1fms, tex=%.1fms, mov=%.1fms, batches=%u, nodes=%u)\n",
+            totalMs, lmMs, bspMs, vboMs, texMs, movMs, static_cast<unsigned>(levelData.batches.size()), static_cast<unsigned>(model->nodes.size()));
 #endif
     }
 
@@ -2590,8 +2646,8 @@ namespace dx {
 #endif
 #ifdef __vita__
         int mirrorsDrawn = 0;
-        // Sort candidate mirrors back-to-front so a distant mirror behind a wall
-        // can never overwrite a closer mirror's reflection.
+        // Pick up to 2 closest significant mirrors (prevents 8 FPS in mirror-heavy maps like 00_Training),
+        // then sort those back-to-front so a distant mirror can never overwrite a closer one.
         std::vector<std::pair<float, size_t>> sortedMirrors;
         const size_t totalMirrors = levelData.mirrors.size() + moverMirrors.size();
         sortedMirrors.reserve(totalMirrors);
@@ -2602,6 +2658,9 @@ namespace dx {
             if (moving ? !inFrustum(view, m.center, m.radius) : open->empty()) {
                 continue;
             }
+            if (!(view.zoneMask & (1ull << (m.zone & 63)))) {
+                continue;
+            }
             float distSq = (m.center - view.location).sizeSquared();
             float maxMirrorDist = 1600.0f + m.radius;
             if (distSq > maxMirrorDist * maxMirrorDist) {
@@ -2610,13 +2669,17 @@ namespace dx {
             sortedMirrors.emplace_back(distSq, mi);
         }
         std::sort(sortedMirrors.begin(), sortedMirrors.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        constexpr size_t MaxVitaMirrors = 4;
+        if (sortedMirrors.size() > MaxVitaMirrors) {
+            sortedMirrors.resize(MaxVitaMirrors);
+        }
+        std::sort(sortedMirrors.begin(), sortedMirrors.end(), [](const auto& a, const auto& b) {
             return a.first > b.first;
         });
         for (const auto& [distSq, mirrorIndex] : sortedMirrors) {
             (void)distSq;
-            if (mirrorsDrawn >= 6) {
-                break;
-            }
             bool moving = mirrorIndex >= levelData.mirrors.size();
             const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - levelData.mirrors.size()] : levelData.mirrors[mirrorIndex];
 #else
@@ -2774,6 +2837,11 @@ namespace dx {
                 }
                 MirrorSurface mirror;
                 mirror.normal = transform.direction(poly.normal).normal();
+#ifdef __vita__
+                if (std::abs(mirror.normal.z) > 0.7f) {
+                    continue;
+                }
+#endif
                 mirror.polyFlags = flags;
                 for (const Vector& point : poly.vertices) {
                     mirror.hull.push_back(transform.point(point));

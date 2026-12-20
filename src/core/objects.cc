@@ -780,18 +780,28 @@ namespace dx {
             }
             if (entry.size > 0) {
 #ifdef __vita__
+                uint8_t stackBuf[4096];
                 std::vector<uint8_t> slice;
+                std::span<const uint8_t> readSpan;
                 bool partialLazy = false;
-                if (!linker.file().resident()) {
+                if (linker.file().resident()) {
+                    readSpan = linker.file().data();
+                } else {
                     bool isLazyResource = (dynamic_cast<UTexture*>(object) != nullptr || dynamic_cast<USound*>(object) != nullptr || dynamic_cast<UMusic*>(object) != nullptr);
                     size_t toRead = static_cast<size_t>(entry.size);
                     if (isLazyResource && toRead > 1024) {
                         toRead = 1024;
                         partialLazy = true;
                     }
-                    slice = linker.file().readSlice(static_cast<size_t>(entry.offset), toRead);
+                    if (toRead <= sizeof(stackBuf)) {
+                        linker.file().readRange(static_cast<size_t>(entry.offset), stackBuf, toRead);
+                        readSpan = std::span<const uint8_t>(stackBuf, toRead);
+                    } else {
+                        slice = linker.file().readSlice(static_cast<size_t>(entry.offset), toRead);
+                        readSpan = std::span<const uint8_t>(slice);
+                    }
                 }
-                Reader reader(linker.file().resident() ? linker.file().data() : std::span<const uint8_t>(slice), linker.file().resident() ? static_cast<size_t>(entry.offset) : 0, linker.file().resident() ? 0 : static_cast<size_t>(entry.offset));
+                Reader reader(readSpan, linker.file().resident() ? static_cast<size_t>(entry.offset) : 0, linker.file().resident() ? 0 : static_cast<size_t>(entry.offset));
 #else
                 Reader reader(linker.file().data(), static_cast<size_t>(entry.offset));
 #endif

@@ -130,10 +130,10 @@ namespace dx {
 
 #ifdef __vita__
     namespace {
-        constexpr size_t VitaResidentThreshold = 4 * 1024 * 1024;
+        constexpr size_t VitaResidentThreshold = 6 * 1024 * 1024; // Keeps DeusEx.u (5.1MB) & DeusExItems.u (5.6MB) resident
         constexpr size_t VitaFdSlots = 48;
-        constexpr size_t VitaPageSize = 16 * 1024;
-        constexpr size_t VitaPageCount = 512; // 8 MB global LRU page cache
+        constexpr size_t VitaPageSize = 64 * 1024;
+        constexpr size_t VitaPageCount = 192; // 12 MB global LRU page cache (4x fewer storage syscalls)
 
         struct FdSlot {
             uint32_t fileId = 0;
