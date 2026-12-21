@@ -244,6 +244,12 @@ namespace dx {
             static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.y * 64.0f)), 0, 255)),
             static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.z * 64.0f)), 0, 255)),
         };
+#ifdef __vita__
+        const uint8_t minAmb = transform.identity ? 3 : 6;
+        ambientBytes[0] = std::max(ambientBytes[0], minAmb);
+        ambientBytes[1] = std::max(ambientBytes[1], minAmb);
+        ambientBytes[2] = std::max(ambientBytes[2], minAmb);
+#endif
         lighting.base.resize(count * 3);
         for (size_t i = 0; i < count; i++) {
             lighting.base[i * 3 + 0] = ambientBytes[0];
@@ -304,16 +310,19 @@ namespace dx {
                             static_cast<int64_t>(std::floor(col.z * 65536.0f)),
                         };
                         for (size_t idx = 0; idx < count; idx++) {
-                            float d2 = (pl.location - lighting.points[idx]).sizeSquared();
+                            Vector delta = pl.location - lighting.points[idx];
+                            float d2 = delta.sizeSquared();
                             if (d2 >= pl.radiusSquared) {
                                 continue;
                             }
                             float falloff = lightDistanceFalloff(d2 / pl.radiusSquared);
-                            int32_t intensity = static_cast<int32_t>(falloff * 140.0f);
+                            float invDist = d2 > 1e-4f ? (1.0f / sqrtApprox(d2)) : 0.0f;
+                            float facing = 0.35f + 0.65f * std::max(0.0f, lighting.normal.dot(delta) * invDist);
+                            int32_t intensity = static_cast<int32_t>(falloff * facing * 42.0f);
                             if (intensity > 0) {
                                 for (size_t c = 0; c < 3; c++) {
-                                    int64_t add = std::min((intensity * pal[c]) >> 16, int64_t { 48 });
-                                    lighting.base[idx * 3 + c] = static_cast<uint8_t>(std::min<int64_t>(lighting.base[idx * 3 + c] + add, 52));
+                                    int64_t add = std::min((intensity * pal[c]) >> 16, int64_t { 14 });
+                                    lighting.base[idx * 3 + c] = static_cast<uint8_t>(std::min<int64_t>(lighting.base[idx * 3 + c] + add, 16));
                                 }
                             }
                         }
@@ -620,10 +629,11 @@ namespace dx {
                             int32_t h = std::max(index.vClamp, 1);
                             size_t count = static_cast<size_t>(w * h);
                             Vector ambient = surfIndex < ctx->surfAmbient->size() ? (*ctx->surfAmbient)[surfIndex] : Vector {};
+                            const uint8_t minAmb = xform.identity ? 3 : 6;
                             uint8_t amb[3] = {
-                                static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.x * 64.0f)), 0, 255)),
-                                static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.y * 64.0f)), 0, 255)),
-                                static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.z * 64.0f)), 0, 255)),
+                                std::max(static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.x * 64.0f)), 0, 255)), minAmb),
+                                std::max(static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.y * 64.0f)), 0, 255)), minAmb),
+                                std::max(static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.z * 64.0f)), 0, 255)), minAmb),
                             };
                             base.resize(count * 3);
                             for (size_t i = 0; i < count; i++) {

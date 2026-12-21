@@ -1787,6 +1787,11 @@ namespace dx {
                                     ambient.z = std::min(ambient.z + bounce.z, 0.18f);
                                 }
                             }
+#ifdef __vita__
+                            ambient.x = std::max(ambient.x, 0.047f);
+                            ambient.y = std::max(ambient.y, 0.047f);
+                            ambient.z = std::max(ambient.z, 0.047f);
+#endif
                             vertex.r = std::min(ambient.x, 1.0f);
                             vertex.g = std::min(ambient.y, 1.0f);
                             vertex.b = std::min(ambient.z, 1.0f);
@@ -2414,18 +2419,7 @@ namespace dx {
             device->setPolygonOffset(true, -1.0f, -1.0f);
         }
 #endif
-        if ((batch.polyFlags & PF_Translucent) && (extra & SHADER_Lightmap) && renderMode != RenderMode::Unlit) {
-            applyBlend(batch.polyFlags, 0);
-            device->drawStaticRanges(geometry, firsts, counts, ranges);
-            device->setBlend(BlendMode::Modulated);
-            device->setFlags(extra);
-            device->bindTexture(device->whiteTexture());
-            device->setTint(0.5f, 0.5f, 0.5f, 1);
-            device->drawStaticRanges(geometry, firsts, counts, ranges);
-            device->setTint(1, 1, 1, 1);
-        } else {
-            device->drawStaticRanges(geometry, firsts, counts, ranges);
-        }
+        device->drawStaticRanges(geometry, firsts, counts, ranges);
 #ifdef __vita__
         if (mirrorBias) {
             device->setPolygonOffset(false, 0.0f, 0.0f);
@@ -2879,6 +2873,7 @@ namespace dx {
         device->setDepthFunc(DepthFunc::LessEqual);
         device->setFrontFace(!view.mirrored);
         device->setColorWrite(false);
+        device->setPolygonOffset(true, 1.0f, 1.0f);
         for (const MirrorSurface& mirror : moverMirrors) {
             if (!(view.zoneMask & (1ull << (mirror.zone & 63)))) {
                 continue;
@@ -2886,6 +2881,7 @@ namespace dx {
             device->setCulling(!(mirror.polyFlags & PF_TwoSided));
             device->draw(mirror.vertices, Primitive::Triangles);
         }
+        device->setPolygonOffset(false, 0.0f, 0.0f);
         device->setColorWrite(true);
     }
 
@@ -4071,22 +4067,6 @@ namespace dx {
         }
         device->bindLightmap(extra.lightmap);
         device->bindTexture(renderMode == RenderMode::LightingOnly ? device->whiteTexture() : texture);
-        if (flags & PF_Translucent) {
-            applyBlend(flags, 0);
-            if (extra.cull) {
-                device->setCulling(true);
-            } else {
-                device->setCulling(false);
-            }
-            device->draw(vertices, Primitive::Triangles);
-            device->setBlend(BlendMode::Modulated);
-            device->setFlags(shaderFlags);
-            device->bindTexture(device->whiteTexture());
-            device->setTint(0.5f, 0.5f, 0.5f, 1);
-            device->draw(vertices, Primitive::Triangles);
-            device->setTint(1, 1, 1, 1);
-            return;
-        }
         applyBlend(flags, shaderFlags);
         if (extra.cull) {
             device->setCulling(true);
@@ -4538,6 +4518,13 @@ namespace dx {
         uint8_t glow = actor::AmbientGlow(actor);
         float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
         ambient += Vector { glowAmount, glowAmount, glowAmount };
+#ifdef DX_VITA_GXM
+        // Continuous minimum ambient floor matching BSP/mover floors so recessed props (keypads, cans, bottles)
+        // and held first-person weapons in zero-ambient zones never render pitch black.
+        ambient.x = std::max(ambient.x, 0.07f);
+        ambient.y = std::max(ambient.y, 0.07f);
+        ambient.z = std::max(ambient.z, 0.07f);
+#endif
         float scaleGlow = actor::ScaleGlow(actor);
         uint32_t actorFlags = styleFlags(actor);
         bool unlitActor = actor::bUnlit(actor) != 0;
@@ -5214,6 +5201,11 @@ namespace dx {
         uint8_t glow = actor::AmbientGlow(actor);
         float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
         ambient += Vector { glowAmount, glowAmount, glowAmount };
+#ifdef DX_VITA_GXM
+        ambient.x = std::max(ambient.x, 0.07f);
+        ambient.y = std::max(ambient.y, 0.07f);
+        ambient.z = std::max(ambient.z, 0.07f);
+#endif
         float scaleGlow = actor::ScaleGlow(actor);
         uint32_t actorFlags = styleFlags(actor);
         bool unlitActor = actor::bUnlit(actor) != 0;
@@ -5759,15 +5751,9 @@ namespace dx {
         transform.scale = scaleOf(brush::MainScale(actor));
         transform.prePivot = actor::PrePivot(actor);
         Rotator actorRotation = actor::Rotation(actor);
-        bool moverMovedFromBase = actor->isA(nameMover) && (
-            mover::KeyNum(actor) != 0
-            || (transform.location - mover::BasePos(actor)).sizeSquared() > 16.0f
-            || actorRotation.pitch != mover::BaseRot(actor).pitch
-            || actorRotation.yaw != mover::BaseRot(actor).yaw
-            || actorRotation.roll != mover::BaseRot(actor).roll);
         UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
         bool moved = cache.textureOverride != matrix || !cache.valid || cache.brush != brush || !sameVector(cache.location, transform.location) || cache.rotation.pitch != actorRotation.pitch || cache.rotation.yaw != actorRotation.yaw || cache.rotation.roll != actorRotation.roll || !sameVector(cache.scale, transform.scale) || !sameVector(cache.prePivot, transform.prePivot);
-        bool dynamicMover = (actor->isA(nameMover) && mover::bDynamicLightMover(actor)) || moverMovedFromBase;
+        bool dynamicMover = actor->isA(nameMover) && mover::bDynamicLightMover(actor);
         const std::vector<Poly>& polys = brush->polys->polys;
         if (!cache.atlas) {
             cache.atlas = std::make_shared<LightmapAtlas>(*device, 256);
@@ -5872,7 +5858,7 @@ namespace dx {
                 }
                 UTexture* texture = matrix ? matrix : asTexture(poly.texture);
                 uint32_t flags = poly.polyFlags | textureFlags(texture);
-                if (flags & (PF_Invisible | PF_Portal)) {
+                if (flags & PF_Invisible) {
                     continue;
                 }
                 const GLTextureInfo* info = device->texture(device->animated(texture));
@@ -5901,6 +5887,11 @@ namespace dx {
                         } else {
                             const Vector& surfaceAmbient = surfAmbient[polyNumber];
                             Vector level = Vector { std::floor(surfaceAmbient.x * 64.0f), std::floor(surfaceAmbient.y * 64.0f), std::floor(surfaceAmbient.z * 64.0f) } * (2.0f / 127.5f);
+#ifdef __vita__
+                            level.x = std::max(level.x, 0.094f);
+                            level.y = std::max(level.y, 0.094f);
+                            level.z = std::max(level.z, 0.094f);
+#endif
                             vertex.r = std::min(level.x, 1.0f);
                             vertex.g = std::min(level.y, 1.0f);
                             vertex.b = std::min(level.z, 1.0f);
@@ -5919,6 +5910,7 @@ namespace dx {
                     group.key = key;
                     group.flags = flags & (PF_Translucent | PF_Modulated | PF_Masked | PF_SpecialLit);
                     group.texture = textureId;
+                    group.source = texture;
                     group.translucent = translucent;
                     group.lightmap = lightmapId;
                     group.cull = !(flags & PF_TwoSided);
@@ -5943,6 +5935,10 @@ namespace dx {
         }
         for (EmittedGroup& group : cache.groups) {
             group.lightMask = group.lightmap ? litMask(group.low, group.high, (group.flags & PF_SpecialLit) != 0) : 0;
+            const GLTextureInfo* frameInfo = group.source ? device->texture(device->animated(group.source)) : nullptr;
+            if (frameInfo) {
+                group.texture = frameInfo->id;
+            }
         }
         appendGroups(cache.groups, brushBatches);
     }
@@ -6005,7 +6001,7 @@ namespace dx {
             }
             UTexture* texture = device->animated(matrix ? matrix : asTexture(poly.texture));
             polyFlags[i] = poly.polyFlags | textureFlags(texture);
-            if (polyFlags[i] & (PF_Invisible | PF_Portal)) {
+            if (polyFlags[i] & PF_Invisible) {
                 continue;
             }
             polyInfo[i] = device->texture(texture);
@@ -6049,7 +6045,7 @@ namespace dx {
                 continue;
             }
             uint32_t flags = polyFlags[polyNumber];
-            if (flags & (PF_Invisible | PF_Portal)) {
+            if (flags & PF_Invisible) {
                 continue;
             }
             const GLTextureInfo* info = polyInfo[polyNumber];
@@ -7421,6 +7417,9 @@ namespace dx {
             uint8_t glow = actor::AmbientGlow(actor);
             float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
             ambient += Vector { glowAmount, glowAmount, glowAmount };
+            ambient.x = std::max(ambient.x, 0.07f);
+            ambient.y = std::max(ambient.y, 0.07f);
+            ambient.z = std::max(ambient.z, 0.07f);
             float scaleGlow = actor::ScaleGlow(actor);
             uint32_t actorFlags = styleFlags(actor);
             bool unlitActor = actor::bUnlit(actor) != 0;

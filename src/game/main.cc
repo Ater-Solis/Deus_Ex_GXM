@@ -2550,7 +2550,26 @@ namespace {
 #endif
                     dx::vm::Call(player, dx::Name("PreRender")).obj(canvasActor).run();
                     if (viewActor) {
+                        // DeusExPlayer.DrugEffects wobbles DesiredFOV while poisoned/drugged, which trips
+                        // Weapon.RenderOverlays' `if (DesiredFOV != DefaultFOV) return;` check and makes the
+                        // first-person weapon disappear/flicker. Temporarily match DefaultFOV when not zoomed.
+                        bool restoredDrugFov = false;
+                        float savedDesiredFov = 0.0f;
+                        static const dx::Name nameDxPlayerOv("DeusExPlayer");
+                        static const dx::Name nameDxWeaponOv("DeusExWeapon");
+                        if (viewActor == player && player->isA(nameDxPlayerOv) && dx::deusexplayer::drugEffectTimer(player) > 0.0f) {
+                            dx::UObject* held = dx::deusexplayer::inHand(player);
+                            bool zoomed = held && !held->destroyed && held->data && held->isA(nameDxWeaponOv) && dx::deusexweapon::bZoomed(held) != 0;
+                            if (!zoomed) {
+                                savedDesiredFov = dx::playerpawn::DesiredFOV(player);
+                                dx::playerpawn::DesiredFOV(player) = dx::playerpawn::DefaultFOV(player);
+                                restoredDrugFov = true;
+                            }
+                        }
                         dx::vm::Call(viewActor, dx::Name("RenderOverlays")).obj(canvasActor).run();
+                        if (restoredDrugFov) {
+                            dx::playerpawn::DesiredFOV(player) = savedDesiredFov;
+                        }
                     }
 #ifdef __vita__
                     uint64_t th1 = SDL_GetPerformanceCounter();
