@@ -172,7 +172,9 @@ namespace dx {
     {
         Rotator r;
         r.yaw = static_cast<int32_t>(std::atan2(v.y, v.x) * 32768.0f / Pi) & 65535;
-        r.pitch = static_cast<int32_t>(std::atan2(v.z, std::sqrt(v.x * v.x + v.y * v.y)) * 32768.0f / Pi) & 65535;
+        // Keep pitch signed [-16384, +16384] to match UE1 FVector::Rotation() so FClamp() in
+        // AutoTurret.Tick and other scripts clamps downward angles instead of wrapping to +65535.
+        r.pitch = static_cast<int32_t>(std::atan2(v.z, std::sqrt(v.x * v.x + v.y * v.y)) * 32768.0f / Pi);
         r.roll = 0;
         return r;
     }

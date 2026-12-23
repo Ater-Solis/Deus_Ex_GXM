@@ -34,6 +34,9 @@ namespace dx {
         bool hasHudSnapshot() const override;
         void replayHudSnapshot() override;
         void clearHudSnapshot() override;
+        void beginDeferredFrame() override;
+        void endDeferredFrame() override;
+        void replayDeferredFrame() override;
 
     private:
         static constexpr size_t TexCacheSize = 32;
@@ -86,7 +89,9 @@ namespace dx {
         BatchBucket buckets[MaxBuckets] {};
         size_t activeBuckets = 0;
         bool recordingHud = false;
+        bool deferredCapture = false;
         std::vector<HudRecordCmd> hudSnapshot;
+        std::vector<HudRecordCmd> deferredCmds;
     };
 }
 

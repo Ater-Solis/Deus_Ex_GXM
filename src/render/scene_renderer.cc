@@ -595,6 +595,101 @@ namespace dx {
         renderMode = mode;
     }
 
+#ifdef DX_VITA_GXM
+    void SceneRenderer::prepareLevel(ULevel* level, const std::vector<UObject*>& actors)
+    {
+        if (level && levelData.level != level) {
+            buildLevel(level, actors);
+        }
+    }
+
+    void SceneRenderer::captureVitaIterators(ULevel* level, const std::vector<UObject*>& actors)
+    {
+        vitaIterItems.clear();
+        vitaPawnSnaps.clear();
+        vitaIterCaptured = false;
+        if (!iteratorHook || !level || vitaRenderablesLevel != level) {
+            static_cast<void>(actors);
+            return;
+        }
+        // Pre-ensure any newly spawned actors (and their Mesh/Texture/Skin) on Core 0 while Core 2 is idle
+        // so Core 2 never calls objects::ensureLoaded() concurrently with Core 0's World::spawn().
+        for (size_t i = actors.size(); i > 0 && i + 64 > actors.size(); i--) {
+            UObject* a = actors[i - 1];
+            if (!a || a->destroyed) {
+                continue;
+            }
+            if (!a->loaded) {
+                objects::ensureLoaded(a);
+            }
+            if (a->data && a->isA(nameActor)) {
+                if (UObject* m = actor::Mesh(a); m && !m->loaded) objects::ensureLoaded(m);
+                if (UObject* t = actor::Texture(a); t && !t->loaded) objects::ensureLoaded(t);
+                if (UObject* s = actor::Skin(a); s && !s->loaded) objects::ensureLoaded(s);
+            }
+        }
+        static const Name nameLaserEmitter("LaserEmitter");
+        for (const VitaRenderable& entry : vitaRenderables) {
+            UObject* actor = entry.actor;
+            if (!actor || actor->destroyed || !actor->data || actor::bDeleteMe(actor)) {
+                continue;
+            }
+            // Snapshot every active Pawn's transform + animation state on Core 0 while Core 2 is idle
+            // so Core 2 never reads torn/probed physWalking locations or mid-tick crouch/turn animations in mirrors.
+            if (entry.flags & 2) {
+                VitaPawnSnap& ps = vitaPawnSnaps[actor];
+                ps.location = actor::Location(actor);
+                ps.prePivot = actor::PrePivot(actor);
+                ps.rotation = actor::Rotation(actor);
+                ps.drawScale = actor::DrawScale(actor);
+                ps.animState.sequence = actor::AnimSequence(actor);
+                ps.animState.frame = actor::AnimFrame(actor);
+                for (int slot = 0; slot < 4; slot++) {
+                    ps.animState.blendSequences[slot] = actor::BlendAnimSequence(actor, slot);
+                    ps.animState.blendFrames[slot] = actor::BlendAnimFrame(actor, slot);
+                }
+            }
+            if (!(entry.flags & 8) || actor::bHidden(actor)) {
+                continue;
+            }
+            if (actor::RenderIteratorClass(actor) == nullptr) {
+                continue;
+            }
+            bool isLaser = actor->isA(nameLaserEmitter);
+            iteratorHook(actor, [&](UObject* item) {
+                if (!item || item->destroyed || !item->data) {
+                    return;
+                }
+                VitaIterItem snap;
+                snap.owner = actor;
+                snap.proxy = item;
+                snap.location = actor::Location(item);
+                snap.rotation = actor::Rotation(item);
+                snap.drawScale = actor::DrawScale(item);
+                snap.scaleGlow = actor::ScaleGlow(item);
+                snap.fatness = actor::Fatness(item);
+                snap.style = actor::Style(item);
+                snap.drawType = actor::DrawType(item);
+                snap.bUnlit = actor::bUnlit(item);
+                snap.bMeshEnviroMap = actor::bMeshEnviroMap(item);
+                snap.texture = actor::Texture(item);
+                snap.skin = actor::Skin(item);
+                snap.mesh = actor::Mesh(item);
+                snap.isLaser = isLaser;
+                vitaIterItems.push_back(snap);
+            });
+        }
+        vitaIterCaptured = true;
+    }
+
+    void SceneRenderer::clearVitaIterators()
+    {
+        vitaIterItems.clear();
+        vitaPawnSnaps.clear();
+        vitaIterCaptured = false;
+    }
+#endif
+
     void SceneRenderer::flushLevel()
     {
 #ifdef __vita__
@@ -1667,6 +1762,20 @@ namespace dx {
 
             bool operator<(const Key& o) const
             {
+#ifdef __vita__
+                // Group by shader/blend flags then lightmap page then texture so drawWorld minimizes
+                // GXM program switches and lightmap texture re-binds.
+                if (flags != o.flags) {
+                    return flags < o.flags;
+                }
+                if (page != o.page) {
+                    return page < o.page;
+                }
+                if (texture != o.texture) {
+                    return texture < o.texture;
+                }
+                return zone < o.zone;
+#else
                 if (texture != o.texture) {
                     return texture < o.texture;
                 }
@@ -1677,6 +1786,7 @@ namespace dx {
                     return page < o.page;
                 }
                 return zone < o.zone;
+#endif
             }
         };
 
@@ -3502,10 +3612,22 @@ namespace dx {
             if (dynamicLights.size() >= MaxDynamicLights) {
                 break;
             }
+#ifdef __vita__
+            // Skip distant dynamic lights that cannot meaningfully illuminate nearby geometry
+            // and would otherwise push entire BSP batches onto the multi-light dynamic fragment shader.
+            if (distance > 1200.0f) {
+                break;
+            }
+#endif
             DynamicLight entry;
             entry.location = actor::Location(light);
             entry.radius = lightRadius(light);
             entry.color = lightColor(light, static_cast<float>(time));
+#ifdef __vita__
+            if (entry.color.x + entry.color.y + entry.color.z < 0.02f) {
+                continue;
+            }
+#endif
             entry.specialLit = actor::bSpecialLit(light) != 0;
             uint8_t effect = actor::LightEffect(light);
             if (effect == 8 || effect == 12) {
@@ -3566,12 +3688,21 @@ namespace dx {
             return;
         }
         CheckResult hit;
+#ifdef DX_VITA_GXM
+        // Use immutable static BSP lineCheck on Vita so pipelined Core 2 never reads collisionHash
+        // while Core 0's World::tick(N+1) is mutating collisionHash in moveActor().
+        if (world->bspLineCheck(hit, origin, actor::Location(light), {})) {
+            return;
+        }
+        static_cast<void>(viewportActor);
+#else
         if (world->lineCheck(hit, origin, actor::Location(light), {}, nullptr, TRACE_Level | TRACE_Movers)) {
             return;
         }
         if (world->lineCheck(hit, origin, actor::Location(light), {}, nullptr, TRACE_Pawns | TRACE_Others) && hit.actor != viewportActor) {
             return;
         }
+#endif
         for (CoronaLight& corona : coronas) {
             if (corona.actor == light) {
                 corona.bright = std::min(corona.bright + 2.0f * delta, 1.0f);
@@ -4146,7 +4277,9 @@ namespace dx {
             }
         }
         bool canCacheStatic = !hasBlend
-            && (actor::AnimRate(animSource) == 0.0f);
+            && (actor::AnimRate(animSource) == 0.0f)
+            && (animState.frame >= 0.0f)
+            && !animSource->isA(namePawn);
 
         // Fast-path for repeated same-frame static proxy draws (e.g. 30-80 segments of one LaserProxy/ParticleProxy):
         // skips gpuMeshCache hash lookup, zone/ambient lookup, and skin/texture resolution on segments 2..N.
@@ -4783,6 +4916,16 @@ namespace dx {
         float drawScale = actor::DrawScale(actor);
         MeshTransform transform;
         transform.origin = actor::Location(actor) + actor::PrePivot(actor);
+#ifdef DX_VITA_GXM
+        if (vitaIterCaptured && !vitaPawnSnaps.empty()) {
+            auto pit = vitaPawnSnaps.find(actor);
+            if (pit != vitaPawnSnaps.end()) {
+                rotation = rotationAxes(pit->second.rotation);
+                drawScale = pit->second.drawScale;
+                transform.origin = pit->second.location + pit->second.prePivot;
+            }
+        }
+#endif
         transform.x = rotation.xAxis * drawScale;
         transform.y = rotation.yAxis * drawScale;
         transform.z = rotation.zAxis * drawScale;
@@ -4823,14 +4966,36 @@ namespace dx {
     void SceneRenderer::drawMeshWith(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, Vector* specialCornersOut, bool* hasSpecialCornersOut)
     {
         MeshAnimState animState;
-        animState.sequence = actor::AnimSequence(animSource);
-        animState.frame = actor::AnimFrame(animSource);
-        for (int slot = 0; slot < 4; slot++) {
-            animState.blendSequences[slot] = actor::BlendAnimSequence(animSource, slot);
-            animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
+#ifdef DX_VITA_GXM
+        bool usedPawnSnapAnim = false;
+        if (vitaIterCaptured && !vitaPawnSnaps.empty()) {
+            auto pit = vitaPawnSnaps.find(animSource);
+            if (pit != vitaPawnSnaps.end()) {
+                animState = pit->second.animState;
+                usedPawnSnapAnim = true;
+            }
+        }
+        if (!usedPawnSnapAnim)
+#endif
+        {
+            animState.sequence = actor::AnimSequence(animSource);
+            animState.frame = actor::AnimFrame(animSource);
+            for (int slot = 0; slot < 4; slot++) {
+                animState.blendSequences[slot] = actor::BlendAnimSequence(animSource, slot);
+                animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
+            }
         }
         MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, lightActor }];
+#ifdef DX_VITA_GXM
+        // If beginPreposeActorsVita/finishPreposeActorsVita already posed this exact actor in THIS sceneFrame,
+        // trust that freshly preposed cache directly so Core 0's pipelined World::tick(N+1) advancing AnimFrame
+        // or Location does not invalidate Frame N's preposed geometry (prevents 14ms miss storms & NPC flicker).
+        const bool preposedThisFrame = cache.valid && cache.cachedFrame == sceneFrame && cache.gpuLocal && !cache.groups.empty();
+#endif
 #ifdef __vita__
+#ifdef DX_VITA_GXM
+        if (!preposedThisFrame)
+#endif
         {
             uint64_t tg0 = (view.recursion == 0) ? sceKernelGetSystemTimeWide() : 0;
             if (!specialCornersOut && drawMeshGpuStatic(actor, lightActor, mesh, animSource, transform, view, animState, false, 0, mesh->frameVerts, &cache)) {
@@ -4846,6 +5011,11 @@ namespace dx {
             sameAnim = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
         }
         bool sameGeometry = sameAnim && sameVector(cache.transform.origin, transform.origin) && sameVector(cache.transform.x, transform.x) && sameVector(cache.transform.y, transform.y) && sameVector(cache.transform.z, transform.z);
+#ifdef DX_VITA_GXM
+        if (preposedThisFrame) {
+            sameGeometry = true;
+        }
+#endif
 
         ULodMesh* lodMesh = cast<ULodMesh>(mesh);
         bool doLod = lodMesh && lodMesh->lodStrength != 0.0f && !lodMesh->collapsePointThus.empty();
@@ -4903,7 +5073,11 @@ namespace dx {
                 }
             }
         } scopedMeshWithTimer { tmw0, mwWasMiss, actor };
+#ifdef DX_VITA_GXM
+        if (sameGeometry && !preposedThisFrame) {
+#else
         if (sameGeometry) {
+#endif
             if ((cache.lodTarget < 0.0f) != (targetSubset < 0.0f)
                 || (targetSubset >= 0.0f && std::abs(cache.lodTarget - targetSubset) > std::max(12.0f, targetSubset * 0.2f))) {
                 sameGeometry = false;
@@ -5111,10 +5285,11 @@ namespace dx {
 #ifdef DX_VITA_GXM
             if (cache.gpuLocal) {
                 GpuMeshUniforms u = cache.gpuUniforms;
-                u.origin[0] = transform.origin.x; u.origin[1] = transform.origin.y; u.origin[2] = transform.origin.z;
-                u.xAxis[0] = transform.x.x; u.xAxis[1] = transform.x.y; u.xAxis[2] = transform.x.z;
-                u.yAxis[0] = transform.y.x; u.yAxis[1] = transform.y.y; u.yAxis[2] = transform.y.z;
-                u.zAxis[0] = transform.z.x; u.zAxis[1] = transform.z.y; u.zAxis[2] = transform.z.z;
+                const MeshTransform& drawTf = preposedThisFrame ? cache.transform : transform;
+                u.origin[0] = drawTf.origin.x; u.origin[1] = drawTf.origin.y; u.origin[2] = drawTf.origin.z;
+                u.xAxis[0] = drawTf.x.x; u.xAxis[1] = drawTf.x.y; u.xAxis[2] = drawTf.x.z;
+                u.yAxis[0] = drawTf.y.x; u.yAxis[1] = drawTf.y.y; u.yAxis[2] = drawTf.y.z;
+                u.zAxis[0] = drawTf.z.x; u.zAxis[1] = drawTf.z.y; u.zAxis[2] = drawTf.z.z;
                 u.eye[0] = view.location.x; u.eye[1] = view.location.y; u.eye[2] = view.location.z;
                 for (EmittedGroup& g : cache.groups) {
                     u.params[2] = g.gpuParam2;
@@ -5244,10 +5419,11 @@ namespace dx {
 #ifdef DX_VITA_GXM
             if (cache.gpuLocal) {
                 GpuMeshUniforms u = cache.gpuUniforms;
-                u.origin[0] = transform.origin.x; u.origin[1] = transform.origin.y; u.origin[2] = transform.origin.z;
-                u.xAxis[0] = transform.x.x; u.xAxis[1] = transform.x.y; u.xAxis[2] = transform.x.z;
-                u.yAxis[0] = transform.y.x; u.yAxis[1] = transform.y.y; u.yAxis[2] = transform.y.z;
-                u.zAxis[0] = transform.z.x; u.zAxis[1] = transform.z.y; u.zAxis[2] = transform.z.z;
+                const MeshTransform& drawTf = preposedThisFrame ? cache.transform : transform;
+                u.origin[0] = drawTf.origin.x; u.origin[1] = drawTf.origin.y; u.origin[2] = drawTf.origin.z;
+                u.xAxis[0] = drawTf.x.x; u.xAxis[1] = drawTf.x.y; u.xAxis[2] = drawTf.x.z;
+                u.yAxis[0] = drawTf.y.x; u.yAxis[1] = drawTf.y.y; u.yAxis[2] = drawTf.y.z;
+                u.zAxis[0] = drawTf.z.x; u.zAxis[1] = drawTf.z.y; u.zAxis[2] = drawTf.z.z;
                 u.eye[0] = view.location.x; u.eye[1] = view.location.y; u.eye[2] = view.location.z;
                 for (EmittedGroup& g : cache.groups) {
                     u.params[2] = g.gpuParam2;
@@ -5716,6 +5892,9 @@ namespace dx {
 
     void SceneRenderer::drawMoverSurfaces(UObject* actor, UModel* brush)
     {
+        if (!actor || !actor->data || !brush || !brush->polys) {
+            return;
+        }
         BrushDrawCache& cache = brushDrawCaches[actor];
         if (!cache.frameModel || cache.brush != brush) {
             cache.frameModel = std::make_shared<UModel>();
@@ -7216,10 +7395,14 @@ namespace dx {
                     }
                     return 0;
                 };
-                // Keep Core 3 (0x80000) dedicated to AsyncVisThread and Vita OS so
-                // prepose workers never contend with visibility or stall on Core 3 preemption.
+                // Core 0 runs World::tick, Core 2 runs VitaRenderThread (and its own finishPreposeActorsVita share),
+                // Core 3 runs AsyncVisThread — so Core 1 (0x20000) is the dedicated contention-free prepose helper.
                 hasCore3 = false;
+#ifdef DX_VITA_GXM
+                int numWorkers = 1;
+#else
                 int numWorkers = 2;
+#endif
                 const int masks[3] = { 0x20000, 0x40000, 0x80000 };
                 const char* names[3] = { "pose_w0", "pose_w1", "pose_w2" };
                 for (int k = 0; k < numWorkers; k++) {
@@ -7281,21 +7464,44 @@ namespace dx {
             float drawScale = actor::DrawScale(actor);
             MeshTransform transform;
             transform.origin = actor::Location(actor) + actor::PrePivot(actor);
+
+            MeshAnimState animState;
+            bool hasBlend = false;
+#ifdef DX_VITA_GXM
+            bool usedPawnSnap = false;
+            if (vitaIterCaptured && !vitaPawnSnaps.empty()) {
+                auto pit = vitaPawnSnaps.find(actor);
+                if (pit != vitaPawnSnaps.end()) {
+                    rotation = rotationAxes(pit->second.rotation);
+                    drawScale = pit->second.drawScale;
+                    transform.origin = pit->second.location + pit->second.prePivot;
+                    if (animSource == actor) {
+                        animState = pit->second.animState;
+                        for (int slot = 0; slot < 4; slot++) {
+                            if (!animState.blendSequences[slot].none() && animState.blendFrames[slot] != 0.0f) {
+                                hasBlend = true;
+                            }
+                        }
+                        usedPawnSnap = true;
+                    }
+                }
+            }
+            if (!usedPawnSnap)
+#endif
+            {
+                animState.sequence = actor::AnimSequence(animSource);
+                animState.frame = actor::AnimFrame(animSource);
+                for (int slot = 0; slot < 4; slot++) {
+                    animState.blendSequences[slot] = actor::BlendAnimSequence(animSource, slot);
+                    animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
+                    if (!animState.blendSequences[slot].none() && animState.blendFrames[slot] != 0.0f) {
+                        hasBlend = true;
+                    }
+                }
+            }
             transform.x = rotation.xAxis * drawScale;
             transform.y = rotation.yAxis * drawScale;
             transform.z = rotation.zAxis * drawScale;
-
-            MeshAnimState animState;
-            animState.sequence = actor::AnimSequence(animSource);
-            animState.frame = actor::AnimFrame(animSource);
-            bool hasBlend = false;
-            for (int slot = 0; slot < 4; slot++) {
-                animState.blendSequences[slot] = actor::BlendAnimSequence(animSource, slot);
-                animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
-                if (!animState.blendSequences[slot].none() && animState.blendFrames[slot] != 0.0f) {
-                    hasBlend = true;
-                }
-            }
             MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, actor }];
             bool sameAnim = cache.valid && cache.sequence == animState.sequence && cache.frame == animState.frame;
             for (int slot = 0; slot < 4 && sameAnim; slot++) {
@@ -7340,7 +7546,7 @@ namespace dx {
                 }
                 UObject* weap = (lodMesh && !lodMesh->specialFaces.empty() && actor->isA(namePawn)) ? pawn::Weapon(actor) : nullptr;
                 bool needWorld = weap && weap->data && !weap->destroyed;
-                bool staticPose = (actor::AnimRate(animSource) == 0.0f || mesh->frameVerts <= 64);
+                bool staticPose = (actor::AnimRate(animSource) == 0.0f && animState.frame >= 0.0f && !animSource->isA(namePawn)) || mesh->frameVerts <= 64;
                 bool skipFog = (!view.fog || volumetrics.empty())
                     || (actor::bUnlit(actor) != 0)
                     || (actor::Style(actor) == STY_Translucent)
@@ -7359,6 +7565,13 @@ namespace dx {
             bool envCacheOk = !cache.hasEnv || (view.location - cache.eye).sizeSquared() < 64.0f || (sceneFrame - cache.cachedFrame < 4);
             uint64_t maxCacheAge = cache.staticHits >= 2 ? 300 : 30;
             if (sameGeometry && cache.cacheable && envCacheOk && (sceneFrame - cache.cachedFrame < (nearDynamicLight(actor::Location(actor)) ? 4u : maxCacheAge))) {
+#ifdef DX_VITA_GXM
+                // Stamp cachedFrame so drawMeshWith() trusts this verified cache even if Core 0's pipelined
+                // World::tick(N+1) advances AnimFrame/Location before drawMeshWith() runs 2ms later.
+                if (cache.gpuLocal && !cache.groups.empty()) {
+                    cache.cachedFrame = sceneFrame;
+                }
+#endif
                 continue;
             }
             bool reuseGpuLocalPose = false;
@@ -7775,6 +7988,9 @@ namespace dx {
                 candidates.push_back(actor);
             }
         } else {
+        extern void drainVitaRendererSpawns(std::vector<UObject*>& out, uint32_t& compactionOut);
+        extern void resetVitaRendererSpawns(uint32_t& compactionOut);
+        static uint32_t vitaLastCompaction = 0;
         if (vitaRenderablesLevel != levelData.level) {
             vitaRenderables.clear();
             vitaRenderableSet.clear();
@@ -7786,13 +8002,13 @@ namespace dx {
             vitaRenderablesLevel = levelData.level;
             vitaScannedActors = actors.size();
             vitaLastActor = actors.empty() ? nullptr : actors.back();
-        } else if (actors.size() != vitaScannedActors || vitaLastActor != (actors.empty() ? nullptr : actors.back())) {
-            if (actors.size() > vitaScannedActors) {
-                for (size_t i = vitaScannedActors; i < actors.size(); i++) {
-                    addVitaRenderable(actors[i]);
-                }
-            } else {
-                // Actors array was compacted by cleanupDestroyed(): prune destroyed entries and pick up any newly spawned tail
+            resetVitaRendererSpawns(vitaLastCompaction);
+        } else {
+            static std::vector<UObject*> pendingSpawns;
+            pendingSpawns.clear();
+            uint32_t curCompaction = vitaLastCompaction;
+            drainVitaRendererSpawns(pendingSpawns, curCompaction);
+            if (curCompaction != vitaLastCompaction) {
                 size_t writeIdx = 0;
                 for (size_t i = 0; i < vitaRenderables.size(); i++) {
                     UObject* a = vitaRenderables[i].actor;
@@ -7806,15 +8022,10 @@ namespace dx {
                     }
                 }
                 vitaRenderables.resize(writeIdx);
-                // Scan only tail actors not yet in set (fast pointer hash check, no isA/pointLeaf for existing actors)
-                for (size_t i = actors.size(); i > 0; i--) {
-                    UObject* a = actors[i - 1];
-                    if (!a || a->destroyed) {
-                        continue;
-                    }
-                    if (vitaRenderableSet.count(a)) {
-                        break;
-                    }
+                vitaLastCompaction = curCompaction;
+            }
+            for (UObject* a : pendingSpawns) {
+                if (a && !a->destroyed) {
                     addVitaRenderable(a);
                 }
             }
@@ -8119,6 +8330,39 @@ namespace dx {
                 drawActor(actor, view);
             }
         }
+#ifdef DX_VITA_GXM
+        if (vitaIterCaptured) {
+            for (const VitaIterItem& snap : vitaIterItems) {
+                UObject* owner = snap.owner;
+                UObject* item = snap.proxy;
+                if (!owner || owner->destroyed || !owner->data || !item || item->destroyed || !item->data) {
+                    continue;
+                }
+                Vector ownerLoc = actor::Location(owner);
+                bool closeFx = (ownerLoc - view.location).sizeSquared() < 400.0f * 400.0f;
+                if (!closeFx && !snap.isLaser) {
+                    if (!inFrustum(view, snap.location, actorRadius(item))) {
+                        continue;
+                    }
+                }
+                actor::Location(item) = snap.location;
+                actor::Rotation(item) = snap.rotation;
+                actor::DrawScale(item) = snap.drawScale;
+                actor::ScaleGlow(item) = snap.scaleGlow;
+                actor::Fatness(item) = snap.fatness;
+                actor::Style(item) = snap.style;
+                actor::DrawType(item) = snap.drawType;
+                actor::bUnlit(item) = snap.bUnlit;
+                actor::bMeshEnviroMap(item) = snap.bMeshEnviroMap;
+                actor::Texture(item) = snap.texture;
+                actor::Skin(item) = snap.skin;
+                actor::Mesh(item) = snap.mesh;
+                setActorOrder(owner, view);
+                currentDistance = (snap.location - view.location).sizeSquared();
+                drawActor(item, view);
+            }
+        } else
+#endif
         if (!scratchIterActors.empty() && iteratorHook) {
             static const Name nameLaserEmitter("LaserEmitter");
             for (UObject* actor : scratchIterActors) {

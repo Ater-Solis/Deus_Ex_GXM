@@ -172,6 +172,28 @@ namespace dx {
         }
     }
 
+    static std::vector<UObject*> vitaRendererPendingSpawns;
+    static uint32_t vitaRendererCompactionCount = 0;
+    static void (*vitaBeforeCleanupCallback)() = nullptr;
+
+    void setVitaBeforeCleanupHook(void (*cb)())
+    {
+        vitaBeforeCleanupCallback = cb;
+    }
+
+    void drainVitaRendererSpawns(std::vector<UObject*>& out, uint32_t& compactionOut)
+    {
+        out.swap(vitaRendererPendingSpawns);
+        vitaRendererPendingSpawns.clear();
+        compactionOut = vitaRendererCompactionCount;
+    }
+
+    void resetVitaRendererSpawns(uint32_t& compactionOut)
+    {
+        vitaRendererPendingSpawns.clear();
+        compactionOut = vitaRendererCompactionCount;
+    }
+
     EngineClasses& engineClasses()
     {
         return classesInstance;
@@ -1141,7 +1163,15 @@ namespace dx {
         UObject* source = templateActor ? templateActor : defaults;
         Vector spawnLocation = location;
         if ((actor::bCollideWorld(source) || actor::bCollideWhenPlacing(source)) && !noCollisionFail) {
-            if (!findSpot(cylinderExtent(source), spawnLocation, false, true)) {
+            bool isCarcassClass = engineClasses().carcass && cls->isA(engineClasses().carcass);
+            if (isCarcassClass) {
+                // Carcasses have a wide 40u CollisionRadius and spawn at the dying pawn's exact location
+                // (while the pawn still blocks actors). Try world-only findSpot first; if even that fails
+                // in a tight corner/doorway, fall back to the dying pawn's location instead of vanishing.
+                if (!findSpot(cylinderExtent(source), spawnLocation, false, false)) {
+                    spawnLocation = location;
+                }
+            } else if (!findSpot(cylinderExtent(source), spawnLocation, false, true)) {
                 return nullptr;
             }
         }
@@ -1155,6 +1185,7 @@ namespace dx {
 #ifdef __vita__
         extern void notifyVitaAllActorsCacheSpawn(UObject*);
         notifyVitaAllActorsCacheSpawn(a);
+        vitaRendererPendingSpawns.push_back(a);
 #endif
         if (level) {
             level->actors.push_back(a);
@@ -1410,6 +1441,7 @@ namespace dx {
         }
         actors.erase(std::remove(actors.begin() + std::min<ptrdiff_t>(2, static_cast<ptrdiff_t>(actors.size())), actors.end(), nullptr), actors.end());
         actorsVersion++;
+        vitaRendererCompactionCount++;
         if (level) {
             level->actors = actors;
         }
@@ -1442,6 +1474,7 @@ namespace dx {
         }
         actors.erase(std::remove(actors.begin() + std::min<ptrdiff_t>(2, static_cast<ptrdiff_t>(actors.size())), actors.end(), nullptr), actors.end());
         actorsVersion++;
+        vitaRendererCompactionCount++;
         if (level) {
             level->actors = actors;
         }
@@ -2282,6 +2315,9 @@ namespace dx {
         }
         tickParity = tickParity ? 0 : 1;
 #ifdef __vita__
+        if (vitaBeforeCleanupCallback) {
+            vitaBeforeCleanupCallback();
+        }
         {
             uint64_t tc0 = sceKernelGetProcessTimeWide();
             cleanupDestroyed();

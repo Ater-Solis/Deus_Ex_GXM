@@ -3057,6 +3057,181 @@ namespace dx {
             const bool res = getCarcassDataNative(self, sender, killer, alliance, carcassName, bCheckName);
             *reinterpret_cast<uint32_t*>(locals + offReturn) = res ? 1u : 0u;
         }
+
+        // ---- Phase 4: DeusEx.ScriptedPawn.UpdatePoison ----
+        void aotScriptedPawnUpdatePoison(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static bool init = false;
+            static size_t offDelta = 0;
+            if (__builtin_expect(!init, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                offDelta = fn->params[0]->offset;
+                init = true;
+            }
+            if (pawn::Health(self) <= 0 || actor::bDeleteMe(self) != 0) {
+                return;
+            }
+            int32_t& counter = scriptedpawn::poisonCounter(self);
+            if (counter > 0) {
+                const float deltaTime = *reinterpret_cast<const float*>(locals + offDelta);
+                float& timer = scriptedpawn::poisonTimer(self);
+                timer += deltaTime;
+                if (timer >= 2.0f) {
+                    timer = 0.0f;
+                    counter--;
+                    static const Name nameTakeDamage("TakeDamage");
+                    static const Name namePoisonEffect("PoisonEffect");
+                    vm::Call(self, nameTakeDamage)
+                        .i(scriptedpawn::poisonDamage(self))
+                        .obj(scriptedpawn::poisoner(self))
+                        .v(actor::Location(self))
+                        .v(Vector { 0.0f, 0.0f, 0.0f })
+                        .n(namePoisonEffect)
+                        .run();
+                }
+                if (counter <= 0 || pawn::Health(self) <= 0 || actor::bDeleteMe(self) != 0) {
+                    static const Name nameStopPoison("StopPoison");
+                    vm::Call(self, nameStopPoison).run();
+                }
+            }
+        }
+
+        // ---- Phase 4: DeusEx.ParticleIterator.Update ----
+        struct PartIterOwnerOffsets {
+            bool init = false;
+            size_t offDelta = 0;
+            size_t offGravity = 0;
+            size_t offScale = 0;
+            size_t offFade = 0;
+            size_t offRiseRate = 0;
+            size_t offLifeSpan = 0;
+            size_t offDrawScale = 0;
+        };
+
+        void aotParticleIteratorUpdate(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static PartIterOwnerOffsets off;
+            static const Name nameParticleGenerator("ParticleGenerator");
+            static const Name nameUpdateParticles("UpdateParticles");
+            UObject* owner = self->outer;
+            if (!owner || !owner->data || !owner->isA(nameParticleGenerator)) {
+                return;
+            }
+            if (__builtin_expect(!off.init, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                off.offDelta = fn->params[0]->offset;
+                UClass* ocls = owner->cls;
+                off.offGravity = propOffsetOrZero(ocls, "bGravity");
+                off.offScale = propOffsetOrZero(ocls, "bScale");
+                off.offFade = propOffsetOrZero(ocls, "bFade");
+                off.offRiseRate = propOffsetOrZero(ocls, "RiseRate");
+                off.offLifeSpan = propOffsetOrZero(ocls, "particleLifeSpan");
+                off.offDrawScale = propOffsetOrZero(ocls, "particleDrawScale");
+                off.init = true;
+            }
+            particleiterator::bOwnerUsesGravity(self) = *reinterpret_cast<const uint32_t*>(owner->data + off.offGravity) ? 1u : 0u;
+            particleiterator::bOwnerScales(self) = *reinterpret_cast<const uint32_t*>(owner->data + off.offScale) ? 1u : 0u;
+            particleiterator::bOwnerFades(self) = *reinterpret_cast<const uint32_t*>(owner->data + off.offFade) ? 1u : 0u;
+            const PointRegion& reg = *reinterpret_cast<const PointRegion*>(actor::Region(owner));
+            particleiterator::OwnerZoneGravity(self) = (reg.zone && reg.zone->data) ? zoneinfo::ZoneGravity(reg.zone).z : 0.0f;
+            particleiterator::OwnerRiseRate(self) = *reinterpret_cast<const float*>(owner->data + off.offRiseRate);
+            particleiterator::OwnerLifeSpan(self) = *reinterpret_cast<const float*>(owner->data + off.offLifeSpan);
+            particleiterator::OwnerDrawScale(self) = *reinterpret_cast<const float*>(owner->data + off.offDrawScale);
+            const float deltaTime = *reinterpret_cast<const float*>(locals + off.offDelta);
+            vm::Call(self, nameUpdateParticles).f(deltaTime).run();
+        }
+
+        // ---- Phase 4: DeusEx.HangingDecoration.Tick ----
+        struct HangingDecoOffsets {
+            bool init = false;
+            size_t offDelta = 0;
+            size_t offFixedSwaying = 0;
+            size_t offRandomize = 0;
+            size_t offSwaying = 0;
+            size_t offOrigRot = 0;
+            size_t offWindTimer = 0;
+            size_t offFixedSwayTimer = 0;
+            size_t offFixedSwayPeriod = 0;
+            size_t offFixedSwayDir = 0;
+            size_t offWind = 0;
+            size_t offSway = 0;
+            size_t offSwayDamping = 0;
+            size_t offSwayPeriod = 0;
+            size_t offSwayTimer = 0;
+        };
+
+        void aotHangingDecorationTick(UObject* self, uint8_t* locals, Frame& frame)
+        {
+            static HangingDecoOffsets off;
+            static const Name nameUpdateWind("UpdateWind");
+            static const Name nameSetRotation("SetRotation");
+            if (__builtin_expect(!off.init, 0)) {
+                UFunction* fn = static_cast<UFunction*>(frame.node);
+                off.offDelta = fn->params[0]->offset;
+                UClass* cls = self->cls;
+                off.offFixedSwaying = propOffsetOrZero(cls, "bFixedSwaying");
+                off.offRandomize = propOffsetOrZero(cls, "bRandomize");
+                off.offSwaying = propOffsetOrZero(cls, "bSwaying");
+                off.offOrigRot = propOffsetOrZero(cls, "origRot");
+                off.offWindTimer = propOffsetOrZero(cls, "windTimer");
+                off.offFixedSwayTimer = propOffsetOrZero(cls, "FixedSwayTimer");
+                off.offFixedSwayPeriod = propOffsetOrZero(cls, "FixedSwayPeriod");
+                off.offFixedSwayDir = propOffsetOrZero(cls, "FixedSwayDirection");
+                off.offWind = propOffsetOrZero(cls, "wind");
+                off.offSway = propOffsetOrZero(cls, "sway");
+                off.offSwayDamping = propOffsetOrZero(cls, "swayDamping");
+                off.offSwayPeriod = propOffsetOrZero(cls, "swayPeriod");
+                off.offSwayTimer = propOffsetOrZero(cls, "swayTimer");
+                off.init = true;
+            }
+            aotDeusExDecorationTick(self, locals, frame);
+            const float deltaTime = *reinterpret_cast<const float*>(locals + off.offDelta);
+            Rotator rot = *reinterpret_cast<const Rotator*>(self->data + off.offOrigRot);
+
+            auto scaleRot = [](const Rotator& r, float s) -> Rotator {
+                return Rotator { static_cast<int32_t>(r.pitch * s), static_cast<int32_t>(r.yaw * s), static_cast<int32_t>(r.roll * s) };
+            };
+
+            if (*reinterpret_cast<const uint32_t*>(self->data + off.offFixedSwaying) != 0
+                || *reinterpret_cast<const uint32_t*>(self->data + off.offRandomize) != 0) {
+                vm::Call(self, nameUpdateWind).run();
+                *reinterpret_cast<float*>(self->data + off.offWindTimer) += deltaTime;
+                float& fixedTimer = *reinterpret_cast<float*>(self->data + off.offFixedSwayTimer);
+                const float fixedPeriod = *reinterpret_cast<const float*>(self->data + off.offFixedSwayPeriod);
+                const float ang = (2.0f * 3.142f * fixedTimer) / fixedPeriod;
+                const Rotator& wind = *reinterpret_cast<const Rotator*>(self->data + off.offWind);
+                const Rotator& fixedDir = *reinterpret_cast<const Rotator*>(self->data + off.offFixedSwayDir);
+                const Rotator deltaR = scaleRot(fixedDir, std::sin(ang));
+                rot.pitch += wind.pitch + deltaR.pitch;
+                rot.yaw += wind.yaw + deltaR.yaw;
+                rot.roll += wind.roll + deltaR.roll;
+                fixedTimer += deltaTime;
+                if (fixedTimer > fixedPeriod) {
+                    fixedTimer -= fixedPeriod;
+                }
+            }
+            if (*reinterpret_cast<const uint32_t*>(self->data + off.offSwaying) != 0) {
+                float& swayTimer = *reinterpret_cast<float*>(self->data + off.offSwayTimer);
+                const float swayPeriod = *reinterpret_cast<const float*>(self->data + off.offSwayPeriod);
+                float& swayDamping = *reinterpret_cast<float*>(self->data + off.offSwayDamping);
+                Rotator& sway = *reinterpret_cast<Rotator*>(self->data + off.offSway);
+                const float ang = (2.0f * 3.142f * swayTimer) / swayPeriod;
+                const Rotator deltaR = scaleRot(scaleRot(sway, std::sin(ang)), swayDamping);
+                rot.pitch += deltaR.pitch;
+                rot.yaw += deltaR.yaw;
+                rot.roll += deltaR.roll;
+                swayDamping *= 0.995f;
+                if (swayDamping < 0.001f) {
+                    *reinterpret_cast<uint32_t*>(self->data + off.offSwaying) = 0u;
+                    sway = Rotator { 0, 0, 0 };
+                }
+                swayTimer += deltaTime;
+                if (swayTimer > swayPeriod) {
+                    swayTimer -= swayPeriod;
+                }
+            }
+            vm::Call(self, nameSetRotation).r(rot).run();
+        }
     }
 
     namespace deusex {
@@ -3091,6 +3266,10 @@ namespace dx {
             vm::registerAot("DeusEx.ScriptedPawn.PlayFootStep", 1398, 15, aotScriptedPawnPlayFootStep);
             vm::registerAot("DeusEx.DeusExPlayer.RepairInventory", 495, 5, aotDeusExPlayerRepairInventory);
             vm::registerAot("DeusEx.ScriptedPawn.GetCarcassData", 440, 11, aotScriptedPawnGetCarcassData);
+            // Phase 4
+            vm::registerAot("DeusEx.ScriptedPawn.UpdatePoison", 162, 1, aotScriptedPawnUpdatePoison);
+            vm::registerAot("DeusEx.ParticleIterator.Update", 210, 4, aotParticleIteratorUpdate);
+            vm::registerAot("DeusEx.HangingDecoration.Tick", 337, 3, aotHangingDecorationTick);
         }
     }
 }

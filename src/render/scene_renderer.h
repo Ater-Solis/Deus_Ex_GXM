@@ -69,6 +69,11 @@ namespace dx {
         void setTime(double seconds);
         void setViewportTime(double seconds);
         void setRenderMode(RenderMode mode);
+#ifdef DX_VITA_GXM
+        void prepareLevel(ULevel* level, const std::vector<UObject*>& actors);
+        void captureVitaIterators(ULevel* level, const std::vector<UObject*>& actors);
+        void clearVitaIterators();
+#endif
 
         std::function<bool(UObject* actor, const std::function<void(UObject* item)>& emit)> iteratorHook;
 
@@ -626,6 +631,35 @@ namespace dx {
         std::vector<GpuMeshDraw> gpuMeshDraws;
         std::vector<GpuMeshUniforms> gpuMeshUniformPool;
         std::vector<UObject*> scratchIterActors;
+#ifdef DX_VITA_GXM
+        struct VitaIterItem {
+            UObject* owner = nullptr;
+            UObject* proxy = nullptr;
+            Vector location {};
+            Rotator rotation {};
+            float drawScale = 1.0f;
+            float scaleGlow = 1.0f;
+            uint8_t fatness = 128;
+            uint8_t style = 1;
+            uint8_t drawType = 0;
+            uint32_t bUnlit = 0;
+            uint32_t bMeshEnviroMap = 0;
+            UObject* texture = nullptr;
+            UObject* skin = nullptr;
+            UObject* mesh = nullptr;
+            bool isLaser = false;
+        };
+        std::vector<VitaIterItem> vitaIterItems;
+        bool vitaIterCaptured = false;
+        struct VitaPawnSnap {
+            Vector location {};
+            Vector prePivot {};
+            Rotator rotation {};
+            float drawScale = 1.0f;
+            MeshAnimState animState {};
+        };
+        std::unordered_map<UObject*, VitaPawnSnap> vitaPawnSnaps;
+#endif
         std::unordered_map<UMesh*, uint32_t> meshMaskedSlotCache;
         inline void pushGpuMeshDraw(uint32_t vao, int32_t count, const GpuMeshVertex* dynVerts, uint32_t flags, uint32_t texture, uint64_t key, const GpuMeshUniforms& u)
         {

@@ -44,6 +44,9 @@ namespace dx {
         virtual bool hasHudSnapshot() const { return false; }
         virtual void replayHudSnapshot() {}
         virtual void clearHudSnapshot() {}
+        virtual void beginDeferredFrame() {}
+        virtual void endDeferredFrame() {}
+        virtual void replayDeferredFrame() {}
     };
 
     float textWidth(UFont* font, std::string_view text, float spacing);

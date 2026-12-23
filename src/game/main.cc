@@ -23,6 +23,10 @@
 #include <SDL.h>
 #ifdef DX_VITA_GXM
 #include "render/gxm_context.h"
+#include "render/vita_render_thread.h"
+namespace dx {
+    void setVitaBeforeCleanupHook(void (*cb)());
+}
 #else
 #include <glad/gl.h>
 #endif
@@ -1106,7 +1110,15 @@ namespace {
             }
             dx::CanvasHooks& hooks = dx::canvasHooks();
             hooks.target = &renderer->canvas();
-            hooks.drawActor = [this](dx::UObject* actor, bool) {
+            hooks.drawActor = [this](dx::UObject* actor, bool clearZ) {
+#ifdef DX_VITA_GXM
+                if (vitaDeferOverlays) {
+                    vitaDeferredOverlays.push_back({ actor, viewLocation, viewRotation, viewFov, clearZ });
+                    return;
+                }
+#else
+                static_cast<void>(clearZ);
+#endif
                 renderer->drawActorOverlay(actor, viewLocation, viewRotation, viewFov, true);
             };
             hooks.clipboardCopy = [](const std::string& text) {
@@ -1127,7 +1139,16 @@ namespace {
             });
             dx::extension::setActorDrawer([this](dx::Canvas2D&, const dx::extension::ActorDrawRequest& request) {
                 if (request.actor) {
+#ifdef DX_VITA_GXM
+                    renderer->canvas().endDeferredFrame();
+                    dx::gxm::VitaRenderThread::runSync([&]() {
+                        renderer->canvas().replayDeferredFrame();
+                        renderer->drawActorOverlay(request.actor, viewLocation, viewRotation, viewFov, request.clearZ);
+                    });
+                    renderer->canvas().beginDeferredFrame();
+#else
                     renderer->drawActorOverlay(request.actor, viewLocation, viewRotation, viewFov, request.clearZ);
+#endif
                 }
             });
             dx::extension::setViewportDrawer([this](dx::Canvas2D&, const dx::extension::ViewportRequest& request) {
@@ -1139,7 +1160,16 @@ namespace {
                 int y = static_cast<int>(std::lround(request.y));
                 int width = static_cast<int>(std::lround(request.width));
                 int height = static_cast<int>(std::lround(request.height));
+#ifdef DX_VITA_GXM
+                renderer->canvas().endDeferredFrame();
+                dx::gxm::VitaRenderThread::runSync([&]() {
+                    renderer->canvas().replayDeferredFrame();
+                    renderer->drawSceneRect(world->level, world->actors, request.location, request.rotation, request.fov, hidden, x, y, width, height);
+                });
+                renderer->canvas().beginDeferredFrame();
+#else
                 renderer->drawSceneRect(world->level, world->actors, request.location, request.rotation, request.fov, hidden, x, y, width, height);
+#endif
             });
 #ifdef __vita__
             // Skip eager loadDeusExClasses() on Vita: saves ~6s at boot and ~50MB RAM; classes load on demand.
@@ -1312,10 +1342,14 @@ namespace {
                     }
                     loadScreenTitle = pretty.empty() ? "LOADING LEVEL" : ("LOADING " + pretty);
                 }
+                dx::gxm::VitaRenderThread::waitIdle();
                 dx::gxm::presentLoadingScreen(loadScreenTitle.c_str(),
                     isMenuMap ? "PREPARING INTERFACE..." : "LOADING LEVEL DATA...",
                     isMenuMap ? 0.80f : 0.15f);
             }
+#endif
+#ifdef DX_VITA_GXM
+            dx::gxm::VitaRenderThread::waitIdle();
 #endif
             if ((loading || world) && netMode == dx::NM_Standalone) {
                 dx::savegame::selectLevel(target);
@@ -1521,6 +1555,7 @@ namespace {
 #ifdef DX_VITA_GXM
             if (!isMenuMap) {
                 dx::gxm::presentLoadingScreen(loadScreenTitle.c_str(), "BUILDING LIGHTMAPS & GEOMETRY...", 0.85f);
+                renderer->prepareLevel(world->level, world->actors);
             }
 #endif
             return true;
@@ -2515,6 +2550,9 @@ namespace {
 
         void render(int width, int height)
         {
+#ifdef DX_VITA_GXM
+            dx::gxm::VitaRenderThread::waitIdle();
+#endif
             frameWidth = width;
             frameHeight = height;
             dx::extension::setViewportSize(static_cast<float>(width), static_cast<float>(height));
@@ -2522,22 +2560,55 @@ namespace {
                 renderer->setTime(world->timeSeconds);
             }
             renderer->setViewportTime(viewportTime);
-            renderer->beginFrame(width, height);
             viewLocation = {};
             viewRotation = {};
             viewFov = 90;
-            if (world && world->calcView(viewLocation, viewRotation, viewFov)) {
+            bool hasView = world && world->calcView(viewLocation, viewRotation, viewFov);
+            dx::UObject* player = hasView ? world->player() : nullptr;
+            dx::UObject* viewActor = nullptr;
+            if (hasView) {
                 viewFov = displayFov(viewFov, width, height);
-                dx::UObject* player = world->player();
-                dx::UObject* viewActor = nullptr;
                 if (player && !dx::pawn::bBehindView(player)) {
                     viewActor = dx::playerpawn::ViewTarget(player) ? dx::playerpawn::ViewTarget(player) : player;
                 }
+            }
+#ifdef DX_VITA_GXM
+            bool interactiveUiNow = dx::extension::wantsMouse() || vitaWheelMode != 0 || vitaImeActive;
+            vitaPipelineViewActor = viewActor;
+            vitaFramePipelined = hasView && !interactiveUiNow && !vitaImeActive && pendingShot.empty() && options.frames < 0;
+            if (vitaFramePipelined) {
+                // Phase 2/3 Pipelined Path: Capture iterators, overlays, and 2D HUD on Core 0 while Core 2 is idle,
+                // then submit the ENTIRE frame (beginFrame + drawScene + overlays + HUD + swap) asynchronously to Core 2
+                // so Core 0 immediately overlaps World::tick(N+1) with Core 2's full Render(N)!
+                renderer->captureVitaIterators(world->level, world->actors);
+                vitaAfterScene = SDL_GetPerformanceCounter();
+                vitaDeferredOverlays.clear();
+                vitaDeferOverlays = true;
+            } else {
+                renderer->clearVitaIterators();
+                // Menus / security terminals / IME / screenshots: run 3D scene synchronously on Core 2 first
+                // so any UI 3D preview or security camera viewport renders in exact painter's order.
+                dx::gxm::VitaRenderThread::runSync([&]() {
+                    renderer->beginFrame(width, height);
+                    if (hasView) {
+                        renderer->drawScene(world->level, world->actors, viewLocation, viewRotation, viewFov, viewActor);
+                    }
+                });
+                if (hasView) {
+                    vitaAfterScene = SDL_GetPerformanceCounter();
+                    renderer->beginAsyncOcclusion(world->level, viewLocation, viewRotation, viewFov);
+                }
+            }
+            if (hasView) {
+#else
+            renderer->beginFrame(width, height);
+            if (hasView) {
                 renderer->drawScene(world->level, world->actors, viewLocation, viewRotation, viewFov, viewActor);
 #ifdef __vita__
                 vitaAfterScene = SDL_GetPerformanceCounter();
                 // Kick off Core 0 async visibility right after 3D scene so it overlaps with HUD + audio + next World::tick (~25-30ms)
                 renderer->beginAsyncOcclusion(world->level, viewLocation, viewRotation, viewFov);
+#endif
 #endif
                 dx::UObject* canvasActor = canvas(width, height);
                 if (player && !player->destroyed) {
@@ -2573,11 +2644,16 @@ namespace {
                     }
 #ifdef __vita__
                     uint64_t th1 = SDL_GetPerformanceCounter();
+#ifdef DX_VITA_GXM
+                    vitaDeferOverlays = false;
+                    renderer->canvas().beginDeferredFrame();
+#endif
                     {
                         static dx::ULevel* hudLastLevel = nullptr;
-                        static uint32_t hudLastButtons = 0;
                         static int32_t hudLastHealth = -1;
-                        static float hudLastEnergy = -1.0f;
+                        static int32_t hudLastEnergy = -1;
+                        static int32_t hudLastAmmo = -1;
+                        static float hudLastAcc = -1.0f;
                         static dx::UObject* hudLastInHand = nullptr;
                         static dx::UObject* hudLastFrob = nullptr;
                         static int hudSkipAge = 0;
@@ -2588,26 +2664,39 @@ namespace {
                             hudSkipAge = 99;
                         }
 
+                        static const dx::Name namePostRenderFlash("PostRenderFlash");
+                        static const dx::Name namePostRender("PostRender");
+                        static const dx::Name nameDxWeaponHud("DeusExWeapon");
+
                         static int32_t hudLastFlashKey = 0;
                         int32_t curHealth = dx::pawn::Health(player);
                         int32_t curEnergy = static_cast<int32_t>(dx::deusexplayer::Energy(player));
                         dx::UObject* curInHand = dx::deusexplayer::inHand(player);
                         dx::UObject* curFrob = dx::deusexplayer::FrobTarget(player);
                         const dx::Vector& flashFog = dx::playerpawn::FlashFog(player);
-                        int32_t curFlashKey = (static_cast<int32_t>(dx::playerpawn::InstantFlash(player) * 16.0f) & 0xFF)
-                            | ((static_cast<int32_t>(flashFog.x * 16.0f) & 0xFF) << 8)
-                            | ((static_cast<int32_t>(flashFog.y * 16.0f) & 0xFF) << 16)
-                            | ((static_cast<int32_t>(flashFog.z * 16.0f) & 0xFF) << 24);
+                        int32_t curFlashKey = (static_cast<int32_t>(dx::playerpawn::InstantFlash(player) * 8.0f) & 0xFF)
+                            | ((static_cast<int32_t>(flashFog.x * 8.0f) & 0xFF) << 8)
+                            | ((static_cast<int32_t>(flashFog.y * 8.0f) & 0xFF) << 16)
+                            | ((static_cast<int32_t>(flashFog.z * 8.0f) & 0xFF) << 24);
+                        int32_t curAmmo = -1;
+                        float curAcc = -1.0f;
+                        if (curInHand && !curInHand->destroyed && curInHand->data && curInHand->isA(nameDxWeaponHud)) {
+                            curAmmo = dx::deusexweapon::ClipCount(curInHand);
+                            curAcc = dx::deusexweapon::currentAccuracy(curInHand);
+                        }
+
                         bool interactiveUi = dx::extension::wantsMouse() || vitaWheelMode != 0 || vitaImeActive;
                         bool urgentChange = (curHealth != hudLastHealth)
                             || (curInHand != hudLastInHand)
+                            || (curAmmo != hudLastAmmo)
                             || (curFrob != hudLastFrob);
+                        bool accChanged = (std::abs(curAcc - hudLastAcc) > 0.06f);
+                        bool flashChanged = (curFlashKey != hudLastFlashKey);
                         bool stateChanged = urgentChange
-                            || (curFlashKey != hudLastFlashKey)
-                            || (curEnergy != static_cast<int32_t>(hudLastEnergy))
-                            || (vitaPrevButtons != hudLastButtons);
-                        int maxSkip = (vitaLastWorkMs > 36.0) ? 5 : ((vitaLastWorkMs > 28.0) ? 3 : ((vitaLastWorkMs > 22.0) ? 2 : 1));
-                        bool heavyFrameDefer = (vitaLastWorkMs > 28.0) && !urgentChange && (hudSkipAge < 2);
+                            || (curEnergy != hudLastEnergy)
+                            || ((accChanged || flashChanged) && hudSkipAge >= 2);
+                        int maxSkip = (vitaLastWorkMs > 30.0) ? 8 : ((vitaLastWorkMs > 22.0) ? 6 : 5);
+                        bool heavyFrameDefer = (vitaLastWorkMs > 26.0) && !urgentChange && (hudSkipAge < 3);
 
                         bool hasSnap = renderer->canvas().hasHudSnapshot();
                         if (!interactiveUi && hasSnap && ((!stateChanged && hudSkipAge < maxSkip) || heavyFrameDefer)) {
@@ -2619,8 +2708,6 @@ namespace {
                             if (interactiveUi) hudMissUi++;
                             else if (stateChanged) hudMissSt++;
                             else if (!hasSnap) hudMissSn++;
-                            static const dx::Name namePostRenderFlash("PostRenderFlash");
-                            static const dx::Name namePostRender("PostRender");
                             if (!interactiveUi) {
                                 renderer->canvas().beginHudRecord();
                                 dx::vm::Call(player, namePostRenderFlash).obj(canvasActor).run();
@@ -2632,10 +2719,11 @@ namespace {
                                 dx::vm::Call(player, namePostRender).obj(canvasActor).run();
                             }
                             hudLastHealth = curHealth;
-                            hudLastEnergy = static_cast<float>(curEnergy);
+                            hudLastEnergy = curEnergy;
+                            hudLastAmmo = curAmmo;
+                            hudLastAcc = curAcc;
                             hudLastInHand = curInHand;
                             hudLastFrob = curFrob;
-                            hudLastButtons = vitaPrevButtons;
                             hudLastFlashKey = curFlashKey;
                             hudSkipAge = 0;
                             vitaHudSkippedLast = false;
@@ -2676,12 +2764,24 @@ namespace {
 #ifdef __vita__
                 drawVitaWheel(width, height);
 #endif
+#ifdef DX_VITA_GXM
+                vitaDeferOverlays = false;
+                renderer->canvas().endDeferredFrame();
+                if (vitaFramePipelined) {
+                    vitaRenderActorsSnap = world->actors;
+                }
+#endif
             }
+#ifndef DX_VITA_GXM
             renderer->endFrame();
+#endif
         }
 
         std::vector<uint8_t> captureScene(int width, int height)
         {
+#ifdef DX_VITA_GXM
+            dx::gxm::VitaRenderThread::waitIdle();
+#endif
             dx::Vector location;
             dx::Rotator rotation;
             float fov = 90;
@@ -2877,12 +2977,19 @@ namespace {
             int height = 0;
             getDrawableSize(window, &width, &height);
             render(width, height);
+#ifdef DX_VITA_GXM
+            float frameBrightness = static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str()));
+#else
             renderer->applyBrightness(static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str())));
+#endif
 #ifdef __vita__
             uint64_t tAfterRender = SDL_GetPerformanceCounter();
 #endif
             dx::audio::update(viewLocation, viewRotation, delta);
             if (!pendingShot.empty()) {
+#ifdef DX_VITA_GXM
+                dx::gxm::VitaRenderThread::waitIdle();
+#endif
                 std::vector<uint8_t> pixels;
                 int shotWidth = 0;
                 int shotHeight = 0;
@@ -2905,6 +3012,9 @@ namespace {
             }
             if (options.frames >= 0 && frame >= options.frames) {
                 if (!options.screenshot.empty()) {
+#ifdef DX_VITA_GXM
+                    dx::gxm::VitaRenderThread::waitIdle();
+#endif
                     std::vector<uint8_t> pixels;
                     int shotWidth = 0;
                     int shotHeight = 0;
@@ -2916,7 +3026,47 @@ namespace {
 #ifdef __vita__
             uint64_t tBeforeSwap = SDL_GetPerformanceCounter();
 #ifdef DX_VITA_GXM
-            dx::gxm::swapBuffers(vitaImeActive);
+            {
+                bool ime = vitaImeActive;
+                if (vitaFramePipelined && world && world->level) {
+                    dx::ULevel* level = world->level;
+                    dx::Vector loc = viewLocation;
+                    dx::Rotator rot = viewRotation;
+                    float fov = viewFov;
+                    dx::UObject* va = vitaPipelineViewActor;
+                    int rw = width;
+                    int rh = height;
+                    dx::gxm::VitaRenderThread::submit([this, rw, rh, level, loc, rot, fov, va, ime, frameBrightness]() {
+                        uint64_t rt0 = SDL_GetPerformanceCounter();
+                        renderer->beginFrame(rw, rh);
+                        renderer->drawScene(level, vitaRenderActorsSnap, loc, rot, fov, va);
+                        renderer->beginAsyncOcclusion(level, loc, rot, fov);
+                        for (const VitaDeferredOverlay& ov : vitaDeferredOverlays) {
+                            if (ov.actor && !ov.actor->destroyed) {
+                                renderer->drawActorOverlay(ov.actor, ov.loc, ov.rot, ov.fov, ov.clearZ);
+                            }
+                        }
+                        renderer->canvas().replayDeferredFrame();
+                        renderer->endFrame();
+                        renderer->applyBrightness(frameBrightness);
+                        dx::gxm::swapBuffers(ime);
+                        uint64_t rt1 = SDL_GetPerformanceCounter();
+                        vitaLastRenderThreadMs = static_cast<double>(rt1 - rt0) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency());
+                    });
+                } else {
+                    auto finishAndSwap = [this, ime, frameBrightness]() {
+                        renderer->canvas().replayDeferredFrame();
+                        renderer->endFrame();
+                        renderer->applyBrightness(frameBrightness);
+                        dx::gxm::swapBuffers(ime);
+                    };
+                    if (ime || !pendingShot.empty()) {
+                        dx::gxm::VitaRenderThread::runSync(std::move(finishAndSwap));
+                    } else {
+                        dx::gxm::VitaRenderThread::submit(std::move(finishAndSwap));
+                    }
+                }
+            }
 #else
             vglSwapBuffers(vitaImeActive ? GL_TRUE : GL_FALSE);
 #endif
@@ -2940,8 +3090,13 @@ namespace {
 #else
                 unsigned err = static_cast<unsigned>(glGetError());
 #endif
+#ifdef DX_VITA_GXM
+                vitaLog("[PERF] frame=%d fps=%.1f clk=%d/%d tick=%.1fms scene=%.1fms rt=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
+                    frame, fps, scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(), tickMs, sceneMs, vitaLastRenderThreadMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
+#else
                 vitaLog("[PERF] frame=%d fps=%.1f clk=%d/%d tick=%.1fms scene=%.1fms hud=%.1fms aud=%.1fms swap=%.1fms avg=%.1fms max=%.1fms glErr=0x%x\n",
                     frame, fps, scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(), tickMs, sceneMs, hudMs, audMs, swapMs, avgWork, vitaWorkMsMax, err);
+#endif
                 if (vitaFrameCount >= 30) {
                     vitaWorkMsSum = 0.0;
                     vitaWorkMsMax = 0.0;
@@ -3032,6 +3187,21 @@ namespace {
         dx::UFont* vitaWheelFont = nullptr;
         bool vitaGyroEnabled = false;
         float vitaGyroSens = 1.0f;
+#ifdef DX_VITA_GXM
+        struct VitaDeferredOverlay {
+            dx::UObject* actor = nullptr;
+            dx::Vector loc {};
+            dx::Rotator rot {};
+            float fov = 90.0f;
+            bool clearZ = true;
+        };
+        bool vitaDeferOverlays = false;
+        bool vitaFramePipelined = false;
+        dx::UObject* vitaPipelineViewActor = nullptr;
+        std::vector<VitaDeferredOverlay> vitaDeferredOverlays;
+        std::vector<dx::UObject*> vitaRenderActorsSnap;
+        double vitaLastRenderThreadMs = 0.0;
+#endif
 #endif
     };
 }
@@ -3148,10 +3318,10 @@ int main(int argc, char** argv)
 #ifdef __vita__
     scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(222);
-    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuClockFrequency(166);
     scePowerSetGpuXbarClockFrequency(166);
     vitaLogReset();
-    vitaLog("OpenDE PS Vita starting (444MHz CPU, 222MHz GPU/Bus, 166MHz Xbar, 960x544 native 3D, 30fps cap)...\n");
+    vitaLog("OpenDE PS Vita starting (444MHz CPU, 166MHz GPU, 222MHz Bus, 166MHz Xbar, 720x408 3D, 30fps cap)...\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
@@ -3174,7 +3344,13 @@ int main(int argc, char** argv)
         sceKernelExitProcess(1);
         return 1;
     }
-    vitaLog("[GXM] native sceGxm initialized (960x544 display, 960x544 native 3D RT)\n");
+    vitaLog("[GXM] native sceGxm initialized (960x544 display, 720x408 3D RT)\n");
+    if (dx::gxm::VitaRenderThread::start()) {
+        dx::setVitaBeforeCleanupHook([]() {
+            dx::gxm::VitaRenderThread::waitIdle();
+        });
+        vitaLog("[RenderThread] dedicated Core 2 render thread started (pipelined Tick || Render)\n");
+    }
     dx::gxm::presentLoadingScreen("DEUS EX", "STARTING SYSTEM...", 0.05f);
 #else
     vglUseTripleBuffering(GL_TRUE);
@@ -3219,6 +3395,10 @@ int main(int argc, char** argv)
     }
     vitaLog("Exiting with code %d\n", result);
     vitaLogFlush();
+#ifdef DX_VITA_GXM
+    dx::setVitaBeforeCleanupHook(nullptr);
+    dx::gxm::VitaRenderThread::shutdown();
+#endif
     dx::audio::shutdown();
     SDL_Quit();
     sceKernelExitProcess(result);

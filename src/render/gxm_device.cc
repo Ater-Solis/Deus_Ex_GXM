@@ -661,16 +661,47 @@ namespace dx {
 
         // Coalesce multiple ranges into a single sceGxmDraw using the per-frame dynamic index ring!
         uint32_t totalCount = 0;
+        uint32_t maxVertIndex = 0;
         for (int32_t i = 0; i < ranges; i++) {
-            if (counts[i] > 0) {
-                totalCount += static_cast<uint32_t>(counts[i]);
+            int32_t c = counts[i];
+            if (c > 0) {
+                totalCount += static_cast<uint32_t>(c);
+                uint32_t endIdx = static_cast<uint32_t>(firsts[i] + c);
+                if (endIdx > maxVertIndex) {
+                    maxVertIndex = endIdx;
+                }
             }
         }
         if (totalCount == 0) {
             return;
         }
-        if (uint32_t* idx = gxm::allocFrameIndices(totalCount)) {
-            uint32_t* out = idx;
+        if (maxVertIndex <= 65535u) {
+            // Half the CPU write & GPU index fetch bandwidth using U16 indices via cached scratch + memcpy burst
+            uint32_t u32Words = (totalCount + 1u) >> 1;
+            if (uint32_t* idxMem = gxm::allocFrameIndices(u32Words)) {
+                static std::vector<uint16_t> scratch16;
+                if (scratch16.size() < totalCount) {
+                    scratch16.resize(totalCount);
+                }
+                uint16_t* out = scratch16.data();
+                for (int32_t i = 0; i < ranges; i++) {
+                    uint16_t f = static_cast<uint16_t>(firsts[i]);
+                    int32_t c = counts[i];
+                    for (int32_t k = 0; k < c; k++) {
+                        *out++ = static_cast<uint16_t>(f + static_cast<uint16_t>(k));
+                    }
+                }
+                std::memcpy(idxMem, scratch16.data(), static_cast<size_t>(totalCount) * sizeof(uint16_t));
+                sceGxmSetVertexStream(ctx, 0, base);
+                sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idxMem, totalCount);
+                return;
+            }
+        } else if (uint32_t* idx = gxm::allocFrameIndices(totalCount)) {
+            static std::vector<uint32_t> scratch32;
+            if (scratch32.size() < totalCount) {
+                scratch32.resize(totalCount);
+            }
+            uint32_t* out = scratch32.data();
             for (int32_t i = 0; i < ranges; i++) {
                 uint32_t f = static_cast<uint32_t>(firsts[i]);
                 int32_t c = counts[i];
@@ -678,6 +709,7 @@ namespace dx {
                     *out++ = f + static_cast<uint32_t>(k);
                 }
             }
+            std::memcpy(idx, scratch32.data(), static_cast<size_t>(totalCount) * sizeof(uint32_t));
             sceGxmSetVertexStream(ctx, 0, base);
             sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, idx, totalCount);
             return;

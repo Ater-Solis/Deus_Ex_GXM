@@ -127,6 +127,35 @@ namespace dx {
         if (activeBuckets == 0) {
             return;
         }
+        if (deferredCapture) {
+            for (size_t i = 0; i < activeBuckets; i++) {
+                BatchBucket& b = buckets[i];
+                if (b.verts.empty()) {
+                    continue;
+                }
+                if (recordingHud) {
+                    hudSnapshot.emplace_back();
+                    HudRecordCmd& hcmd = hudSnapshot.back();
+                    hcmd.texture = b.texture;
+                    hcmd.style = b.style;
+                    hcmd.masked = b.masked;
+                    hcmd.primitive = b.primitive;
+                    hcmd.clipped = false;
+                    hcmd.verts = b.verts;
+                }
+                deferredCmds.emplace_back();
+                HudRecordCmd& dcmd = deferredCmds.back();
+                dcmd.texture = b.texture;
+                dcmd.style = b.style;
+                dcmd.masked = b.masked;
+                dcmd.primitive = b.primitive;
+                dcmd.clipped = false;
+                dcmd.verts.swap(b.verts);
+                b.verts.clear();
+            }
+            activeBuckets = 0;
+            return;
+        }
         device.useShader();
         device.setViewProj(cachedOrtho);
         device.setPan(0, 0);
@@ -458,6 +487,11 @@ namespace dx {
         if (hudSnapshot.empty()) {
             return;
         }
+        if (deferredCapture) {
+            flush();
+            deferredCmds.insert(deferredCmds.end(), hudSnapshot.begin(), hudSnapshot.end());
+            return;
+        }
         flush();
         device.useShader();
         device.setViewProj(cachedOrtho);
@@ -516,6 +550,83 @@ namespace dx {
         if (curClip) {
             device.disableScissor();
         }
+    }
+
+    void GxmCanvas::beginDeferredFrame()
+    {
+        deferredCmds.clear();
+        deferredCapture = true;
+    }
+
+    void GxmCanvas::endDeferredFrame()
+    {
+        flush();
+        deferredCapture = false;
+    }
+
+    void GxmCanvas::replayDeferredFrame()
+    {
+        if (deferredCmds.empty()) {
+            return;
+        }
+        device.useShader();
+        device.setViewProj(cachedOrtho);
+        device.setPan(0, 0);
+        device.setScale(1, 1);
+        device.setTint(1, 1, 1, 1);
+        device.setDepthTest(false);
+        device.setDepthWrite(false);
+        device.setCulling(false);
+        uint32_t whiteId = textures.white();
+        bool curClip = false;
+        int curRect[4] = {};
+        device.disableScissor();
+        for (const HudRecordCmd& cmd : deferredCmds) {
+            if (cmd.verts.empty()) {
+                continue;
+            }
+            if (cmd.clipped != curClip || (cmd.clipped && !std::equal(cmd.clipRect, cmd.clipRect + 4, curRect))) {
+                curClip = cmd.clipped;
+                if (curClip) {
+                    std::copy(cmd.clipRect, cmd.clipRect + 4, curRect);
+                    device.enableScissor(curRect[0], viewHeight - curRect[1] - curRect[3], curRect[2], curRect[3]);
+                } else {
+                    device.disableScissor();
+                }
+            }
+            int32_t flags = SHADER_Textured;
+            BlendMode mode = BlendMode::Alpha;
+            switch (cmd.style) {
+            case BlendStyle::Masked:
+                flags |= SHADER_AlphaTest;
+                mode = BlendMode::Masked;
+                break;
+            case BlendStyle::Translucent:
+                mode = BlendMode::Translucent;
+                break;
+            case BlendStyle::Modulated:
+                mode = BlendMode::Modulated;
+                if (cmd.masked) {
+                    flags |= SHADER_AlphaTest;
+                }
+                break;
+            case BlendStyle::None:
+            case BlendStyle::Normal:
+                mode = cmd.masked ? BlendMode::Masked : (cmd.texture == whiteId ? BlendMode::Alpha : BlendMode::Opaque);
+                if (cmd.masked) {
+                    flags |= SHADER_AlphaTest;
+                }
+                break;
+            }
+            device.setFlags(flags);
+            device.setBlend(mode);
+            device.bindTexture(cmd.texture);
+            device.draw(cmd.verts, cmd.primitive);
+        }
+        if (curClip) {
+            device.disableScissor();
+        }
+        deferredCmds.clear();
     }
 }
 

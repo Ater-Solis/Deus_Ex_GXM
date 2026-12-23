@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <typeinfo>
 #include <unordered_map>
@@ -762,6 +763,13 @@ namespace dx {
             if (!object || object->loaded) {
                 return;
             }
+#ifdef __vita__
+            static std::recursive_mutex loadMutex;
+            std::lock_guard<std::recursive_mutex> lock(loadMutex);
+            if (object->loaded) {
+                return;
+            }
+#endif
             object->loaded = true;
             Linker& linker = *object->linker;
             const ExportEntry& entry = linker.file().exportAt(object->exportRef);

@@ -15,9 +15,11 @@ namespace dx::gxm {
     constexpr int DisplayStride = 960;
     constexpr int DisplayBufferCount = 3;
 
-    constexpr int SceneWidth = 960;
-    constexpr int SceneHeight = 544;
-    constexpr int SceneStride = 960;
+    constexpr int SceneWidth = 720;
+    constexpr int SceneHeight = 408;
+    constexpr int SceneStride = 720;
+    // When 3D scene resolution matches Display resolution, skip the offscreen RT and full-screen blit pass.
+    constexpr bool DirectToDisplay = (SceneWidth == DisplayWidth && SceneHeight == DisplayHeight);
 
     constexpr uint32_t MaxIdentityIndices = 131072;
     constexpr int32_t ProgramVariantCount = 9;
