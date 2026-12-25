@@ -8,7 +8,7 @@
 
 namespace dx {
     namespace {
-        constexpr size_t MaxVitaDynamicLights = 3;
+        constexpr size_t MaxVitaDynamicLights = 2;
 
         int32_t chooseVariant(int32_t flags)
         {
@@ -88,12 +88,12 @@ namespace dx {
         invalidateBoundPipeline();
         vpX = 0;
         vpY = 0;
-        vpW = gxm::SceneWidth;
-        vpH = gxm::SceneHeight;
+        vpW = gxm::sceneWidth();
+        vpH = gxm::sceneHeight();
         vpNear = 0.0f;
         vpFar = 1.0f;
         gxm::setActiveViewport(vpX, vpY, vpW, vpH, vpNear, vpFar);
-        gxm::setActiveScissor(false, 0, 0, gxm::SceneWidth, gxm::SceneHeight);
+        gxm::setActiveScissor(false, 0, 0, gxm::sceneWidth(), gxm::sceneHeight());
     }
 
     void GxmRenderDevice::endScene(int width, int height, bool)
@@ -124,15 +124,17 @@ namespace dx {
     void GxmRenderDevice::setViewport(int x, int y, int width, int height)
     {
         if (gxm::inOffscreenScene()) {
-            // Scale viewport from logical 960x544 display coordinates to 640x368 offscreen RT
+            // Scale viewport from logical 960x544 display coordinates to active offscreen RT
+            const int sw = gxm::sceneWidth();
+            const int sh = gxm::sceneHeight();
             if (width == gxm::DisplayWidth && height == gxm::DisplayHeight && x == 0 && y == 0) {
                 vpX = 0;
                 vpY = 0;
-                vpW = gxm::SceneWidth;
-                vpH = gxm::SceneHeight;
+                vpW = sw;
+                vpH = sh;
             } else {
-                float sx = static_cast<float>(gxm::SceneWidth) / static_cast<float>(gxm::DisplayWidth);
-                float sy = static_cast<float>(gxm::SceneHeight) / static_cast<float>(gxm::DisplayHeight);
+                float sx = static_cast<float>(sw) / static_cast<float>(gxm::DisplayWidth);
+                float sy = static_cast<float>(sh) / static_cast<float>(gxm::DisplayHeight);
                 vpX = static_cast<int>(x * sx);
                 vpY = static_cast<int>(y * sy);
                 vpW = std::max(1, static_cast<int>(width * sx + 0.5f));
@@ -151,8 +153,8 @@ namespace dx {
     {
         scissorEnabled = true;
         if (gxm::inOffscreenScene()) {
-            float sx = static_cast<float>(gxm::SceneWidth) / static_cast<float>(gxm::DisplayWidth);
-            float sy = static_cast<float>(gxm::SceneHeight) / static_cast<float>(gxm::DisplayHeight);
+            float sx = static_cast<float>(gxm::sceneWidth()) / static_cast<float>(gxm::DisplayWidth);
+            float sy = static_cast<float>(gxm::sceneHeight()) / static_cast<float>(gxm::DisplayHeight);
             scX = static_cast<int>(x * sx);
             scY = static_cast<int>(y * sy);
             scW = static_cast<int>(width * sx + 0.5f);
@@ -354,20 +356,43 @@ namespace dx {
     {
         size_t count = std::min(lights.size(), MaxVitaDynamicLights);
         dynLightCount = static_cast<int32_t>(count);
-        for (size_t i = 0; i < count; i++) {
-            const DynamicLight& l = lights[i];
-            dynLightPos[i * 4 + 0] = l.location.x;
-            dynLightPos[i * 4 + 1] = l.location.y;
-            dynLightPos[i * 4 + 2] = l.location.z;
-            dynLightPos[i * 4 + 3] = l.radius;
-            dynLightColor[i * 4 + 0] = l.color.x;
-            dynLightColor[i * 4 + 1] = l.color.y;
-            dynLightColor[i * 4 + 2] = l.color.z;
-            dynLightColor[i * 4 + 3] = 1.0f;
-            dynLightDir[i * 4 + 0] = l.direction.x;
-            dynLightDir[i * 4 + 1] = l.direction.y;
-            dynLightDir[i * 4 + 2] = l.direction.z;
-            dynLightDir[i * 4 + 3] = l.cone;
+        for (size_t i = 0; i < MaxVitaDynamicLights; i++) {
+            if (i < count) {
+                const DynamicLight& l = lights[i];
+                dynLightPos[i * 4 + 0] = l.location.x;
+                dynLightPos[i * 4 + 1] = l.location.y;
+                dynLightPos[i * 4 + 2] = l.location.z;
+                dynLightPos[i * 4 + 3] = (l.radius > 1e-4f) ? (1.0f / l.radius) : 0.0f;
+                dynLightColor[i * 4 + 0] = l.color.x;
+                dynLightColor[i * 4 + 1] = l.color.y;
+                dynLightColor[i * 4 + 2] = l.color.z;
+                dynLightColor[i * 4 + 3] = 1.0f;
+                if (l.cone < 0.9999f) {
+                    float invRange = 1.0f / std::max(1.0f - l.cone, 0.001f);
+                    dynLightDir[i * 4 + 0] = l.direction.x * invRange;
+                    dynLightDir[i * 4 + 1] = l.direction.y * invRange;
+                    dynLightDir[i * 4 + 2] = l.direction.z * invRange;
+                    dynLightDir[i * 4 + 3] = -l.cone * invRange;
+                } else {
+                    dynLightDir[i * 4 + 0] = 0.0f;
+                    dynLightDir[i * 4 + 1] = 0.0f;
+                    dynLightDir[i * 4 + 2] = 0.0f;
+                    dynLightDir[i * 4 + 3] = 1.0f;
+                }
+            } else {
+                dynLightPos[i * 4 + 0] = 0.0f;
+                dynLightPos[i * 4 + 1] = 0.0f;
+                dynLightPos[i * 4 + 2] = 0.0f;
+                dynLightPos[i * 4 + 3] = 0.0f;
+                dynLightColor[i * 4 + 0] = 0.0f;
+                dynLightColor[i * 4 + 1] = 0.0f;
+                dynLightColor[i * 4 + 2] = 0.0f;
+                dynLightColor[i * 4 + 3] = 0.0f;
+                dynLightDir[i * 4 + 0] = 0.0f;
+                dynLightDir[i * 4 + 1] = 0.0f;
+                dynLightDir[i * 4 + 2] = 0.0f;
+                dynLightDir[i * 4 + 3] = 1.0f;
+            }
         }
         fragUniformsDirty = true;
     }
@@ -510,13 +535,13 @@ namespace dx {
                     setIntUniform(fbuf, fpParams.uLightCount, dynLightCount);
                 }
                 if (fpParams.uLightPosition && dynLightCount > 0) {
-                    sceGxmSetUniformDataF(fbuf, fpParams.uLightPosition, 0, static_cast<unsigned int>(dynLightCount * 4), dynLightPos);
+                    sceGxmSetUniformDataF(fbuf, fpParams.uLightPosition, 0, static_cast<unsigned int>(MaxVitaDynamicLights * 4), dynLightPos);
                 }
                 if (fpParams.uLightColor && dynLightCount > 0) {
-                    sceGxmSetUniformDataF(fbuf, fpParams.uLightColor, 0, static_cast<unsigned int>(dynLightCount * 4), dynLightColor);
+                    sceGxmSetUniformDataF(fbuf, fpParams.uLightColor, 0, static_cast<unsigned int>(MaxVitaDynamicLights * 4), dynLightColor);
                 }
                 if (fpParams.uLightDirection && dynLightCount > 0) {
-                    sceGxmSetUniformDataF(fbuf, fpParams.uLightDirection, 0, static_cast<unsigned int>(dynLightCount * 4), dynLightDir);
+                    sceGxmSetUniformDataF(fbuf, fpParams.uLightDirection, 0, static_cast<unsigned int>(MaxVitaDynamicLights * 4), dynLightDir);
                 }
                 }
             }

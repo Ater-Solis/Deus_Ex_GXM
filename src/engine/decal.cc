@@ -79,7 +79,7 @@ namespace dx {
             }
             pMin.x -= 2.0f; pMin.y -= 2.0f; pMin.z -= 2.0f;
             pMax.x += 2.0f; pMax.y += 2.0f; pMax.z += 2.0f;
-            static std::vector<Vector> polygon;
+            thread_local std::vector<Vector> polygon;
             for (int32_t node : surfNodes(world, model, piece.surf)) {
                 const BspNode& bn = model->nodes[static_cast<size_t>(node)];
                 if (bn.numVertices == 0) {
@@ -162,8 +162,8 @@ namespace dx {
     {
         const BspNode& current = model->nodes[static_cast<size_t>(node)];
         const Vector& normal = model->vectors[static_cast<size_t>(model->surfs[static_cast<size_t>(current.surf)].vNormal)];
-        static std::vector<float> distances;
-        static std::vector<Vector> clipped;
+        thread_local std::vector<float> distances;
+        thread_local std::vector<Vector> clipped;
         for (int32_t i = 0; i < current.numVertices && !polygon.empty(); i++) {
             const Vector& from = nodePoint(model, current, i == 0 ? current.numVertices - 1 : i - 1);
             const Vector& to = nodePoint(model, current, i);
@@ -232,12 +232,18 @@ namespace dx {
         if (forward.dot(normal) == 0 || std::abs((base - hitPoint).dot(normal)) > 0.001f || !surfAccepts(model, surf)) {
             return false;
         }
-        std::vector<DecalPiece>& pieces = world.decals.pieces[decal];
         std::vector<int32_t> surfList;
-        for (const DecalPiece& existing : pieces) {
-            surfList.push_back(existing.surf);
+        {
+            std::lock_guard<std::mutex> lock(world.decals.mutex);
+            auto it = world.decals.pieces.find(decal);
+            if (it != world.decals.pieces.end()) {
+                for (const DecalPiece& existing : it->second) {
+                    surfList.push_back(existing.surf);
+                }
+            }
         }
         surfList.push_back(surf);
+        std::vector<DecalPiece> newPieces;
         DecalPiece piece;
         piece.surf = surf;
         float radius = static_cast<float>(std::sqrt(static_cast<double>(static_cast<float>(texture->width()) * actor::DrawScale(decal) * actor::DrawScale(decal) * static_cast<float>(texture->width()) * 0.5f)));
@@ -260,14 +266,15 @@ namespace dx {
         second = unitOrSame(second) * radius;
         piece.vertices = { hitPoint + first, hitPoint + second, hitPoint - first, hitPoint - second };
         collectNodes(world, model, piece);
-        pieces.push_back(piece);
+        newPieces.push_back(std::move(piece));
+        const DecalPiece& primaryPiece = newPieces.front();
         int32_t levels = decal::MultiDecalLevel(decal);
         Vector lift = unitOrSame(normal) * -16.0f;
-        Vector edgeU = piece.vertices[1] - piece.vertices[0];
-        Vector edgeV = piece.vertices[3] - piece.vertices[0];
+        Vector edgeU = primaryPiece.vertices[1] - primaryPiece.vertices[0];
+        Vector edgeV = primaryPiece.vertices[3] - primaryPiece.vertices[0];
         for (int32_t i = 0; i < levels; i++) {
             for (int32_t j = 0; j < levels; j++) {
-                Vector sample = piece.vertices[0] + edgeU * static_cast<float>((static_cast<double>(i) + 1.0) / static_cast<double>(levels)) + edgeV * static_cast<float>((static_cast<double>(j) + 1.0) / static_cast<double>(levels));
+                Vector sample = primaryPiece.vertices[0] + edgeU * static_cast<float>((static_cast<double>(i) + 1.0) / static_cast<double>(levels)) + edgeV * static_cast<float>((static_cast<double>(j) + 1.0) / static_cast<double>(levels));
                 Vector start = sample - lift;
                 Vector stop = sample + lift;
                 CheckResult sampleHit;
@@ -291,7 +298,7 @@ namespace dx {
                 DecalPiece extra;
                 extra.surf = other;
                 for (size_t k = 0; k < 4; k++) {
-                    const Vector& vertex = piece.vertices[k];
+                    const Vector& vertex = primaryPiece.vertices[k];
                     Vector along = planeHit(vertex - normal, vertex, otherBase, otherNormal);
                     Vector projectedVertex = planeHit(vertex - otherNormal, vertex, otherBase, otherNormal);
                     float projectedDistance = (vertex - projectedVertex).size() / cosine;
@@ -300,7 +307,14 @@ namespace dx {
                     extra.vertices[k] = projectedVertex - slide * (alongDistance - projectedDistance);
                 }
                 collectNodes(world, model, extra);
-                pieces.push_back(extra);
+                newPieces.push_back(std::move(extra));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(world.decals.mutex);
+            std::vector<DecalPiece>& dst = world.decals.pieces[decal];
+            for (DecalPiece& np : newPieces) {
+                dst.push_back(std::move(np));
             }
         }
         return true;
@@ -308,6 +322,7 @@ namespace dx {
 
     void detachDecal(World& world, UObject* decal)
     {
+        std::lock_guard<std::mutex> lock(world.decals.mutex);
         world.decals.pieces.erase(decal);
     }
 }

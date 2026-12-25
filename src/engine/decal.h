@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -19,6 +20,7 @@ namespace dx {
     };
 
     struct DecalRegistry {
+        mutable std::mutex mutex;
         UModel* model = nullptr;
         std::vector<std::vector<int32_t>> surfNodes;
         std::unordered_map<UObject*, std::vector<DecalPiece>> pieces;

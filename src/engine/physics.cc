@@ -47,12 +47,32 @@ namespace dx {
             return group && group->outer && group->name == Name("Ladder");
         }
 
-        void climbLadder(UObject* a, float tick, float speed)
+        void stepUp(UObject* a, const Vector& gravDir, const Vector& desiredDir, Vector delta, CheckResult& hit);
+
+        void climbLadder(UObject* a, const Vector& delta)
         {
+            Vector forward = rotationAxes(actor::Rotation(a)).xAxis;
+            forward.z = 0;
+            forward = forward.normal();
+            float along = delta.dot(forward);
             int32_t pitch = pawn::ViewRotation(a).pitch & 65535;
-            float direction = (pitch > 32768 && pitch < 61000) ? -1.0f : 1.0f;
+            float angle = static_cast<float>(pitch > 32768 ? pitch - 65536 : pitch) * Pi / 32768.0f;
+            Vector climb = delta + forward * (along * (std::cos(angle) - 1.0f)) + Vector { 0, 0, along * 0.5f * std::sin(angle) };
             CheckResult hit;
-            move(a, { 0, 0, direction * speed * tick }, hit);
+            move(a, climb, hit);
+            if (hit.time < 1.0f && !a->destroyed && climb.sizeSquared() > 1e-6f) {
+                Vector gravDir { 0, 0, -1 };
+                Vector climbDir = climb.normal();
+                float upDown = gravDir.dot(climbDir);
+                if (std::abs(hit.normal.z) < 0.2f && upDown < 0.5f && upDown > -0.2f) {
+                    stepUp(a, gravDir, climbDir, climb * (1.0f - hit.time), hit);
+                    return;
+                }
+                Vector slide = (climb - hit.normal * climb.dot(hit.normal)) * (1.0f - hit.time);
+                if (slide.dot(climb) > 0) {
+                    move(a, slide, hit);
+                }
+            }
         }
 
         Vector zoneGravity(UObject* a)
@@ -318,7 +338,8 @@ namespace dx {
             acceleration.z = 0;
             Vector accelDir = acceleration.zero() ? Vector {} : acceleration.normal();
             calcVelocity(a, accelDir, deltaTime, pawn::GroundSpeed(a), zoneGroundFriction(a), false, true, false);
-            Vector desiredMove = actor::Velocity(a);
+            Vector walkVelocity = actor::Velocity(a);
+            Vector desiredMove = walkVelocity;
             Vector zoneVel = zoneVelocity(a);
             if (isPlayerPawn(a) || zoneVel.sizeSquared() > 90000.0f) {
                 desiredMove = desiredMove + zoneVel;
@@ -331,6 +352,7 @@ namespace dx {
             actor::OldLocation(a) = actor::Location(a);
             actor::bJustTeleported(a) = 0;
             bool checkedFall = false;
+            bool climbing = false;
             float remaining = deltaTime;
             float height = actor::CollisionHeight(a);
             Vector extent = cylinderExtent(a);
@@ -359,20 +381,13 @@ namespace dx {
                 if (isPlayerPawn(a)) {
                     Vector facing = rotationAxes(actor::Rotation(a)).xAxis;
                     Vector ladderDir = accelDir.zero() ? facing : accelDir;
-                    if (ladderAhead(a, ladderDir)) {
+                    climbing = ladderAhead(a, ladderDir) || (!zeroMove && !accelDir.zero() && ladderAhead(a, facing));
+                    if (climbing) {
                         if (zeroMove || accelDir.zero()) {
                             remaining = 0;
                             continue;
                         }
-                        climbLadder(a, tick, std::max(desiredMove.size(), pawn::GroundSpeed(a) * 0.5f) * 0.5f);
-                        move(a, delta, hit);
-                        if (a->destroyed) {
-                            return;
-                        }
-                        continue;
-                    }
-                    if (!zeroMove && !accelDir.zero() && ladderAhead(a, facing)) {
-                        move(a, delta, hit);
+                        climbLadder(a, delta);
                         if (a->destroyed) {
                             return;
                         }
@@ -524,7 +539,9 @@ namespace dx {
                     }
                 }
             }
-            if (!actor::bJustTeleported(a)) {
+            if (climbing) {
+                actor::Velocity(a) = walkVelocity;
+            } else if (!actor::bJustTeleported(a)) {
                 actor::Velocity(a) = (actor::Location(a) - actor::OldLocation(a)) / deltaTime;
             }
             actor::Velocity(a).z = 0;
@@ -682,7 +699,7 @@ namespace dx {
 
         void physFlying(UObject* a, float deltaTime, int iterations)
         {
-            if (region(a).zoneNumber == 0) {
+            if (actor::bCollideWorld(a) && region(a).zoneNumber == 0) {
                 if (!pawn::bIsPlayer(a)) {
                     world().destroy(a);
                 }

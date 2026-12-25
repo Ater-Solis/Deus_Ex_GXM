@@ -1709,7 +1709,11 @@ namespace dx {
                             outs[outCount++] = { stack.propAddr, param };
                         }
                     } else {
+                        stack.propAddr = nullptr;
                         stack.step(stack.object, slot);
+                    }
+                    if (__builtin_expect(param->arrayDim > 1 && stack.propAddr != nullptr, 0)) {
+                        param->copyAll(slot, stack.propAddr);
                     }
                     if (__builtin_expect(stack.nullContext == slot, 0)) {
                         param->clear(slot);
@@ -1786,7 +1790,12 @@ namespace dx {
             }
 
             for (size_t i = outCount; i > 0; i--) {
-                copyPropertyFast(outs[i - 1].property, outs[i - 1].address, localsPtr + outs[i - 1].property->offset);
+                const UProperty* outProp = outs[i - 1].property;
+                if (__builtin_expect(outProp->arrayDim > 1, 0)) {
+                    outProp->copyAll(outs[i - 1].address, localsPtr + outProp->offset);
+                } else {
+                    copyPropertyFast(outProp, outs[i - 1].address, localsPtr + outProp->offset);
+                }
             }
             if (result && function->returnParm) {
                 copyPropertyFast(function->returnParm, result, localsPtr + function->returnParm->offset);

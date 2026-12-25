@@ -362,6 +362,7 @@ namespace dx {
         result->linker = this;
         result->exportRef = ref;
         result->loaded = false;
+        result->loadComplete.store(false, std::memory_order_relaxed);
         exports[static_cast<size_t>(ref - 1)] = result;
         objects::registerObject(result);
         result->outer = entry.outer != 0 ? object(entry.outer) : packageObject;
@@ -760,13 +761,17 @@ namespace dx {
 
         void ensureLoaded(UObject* object)
         {
-            if (!object || object->loaded) {
+#ifdef __vita__
+            if (!object || object->loadComplete.load(std::memory_order_acquire)) {
                 return;
             }
-#ifdef __vita__
             static std::recursive_mutex loadMutex;
             std::lock_guard<std::recursive_mutex> lock(loadMutex);
             if (object->loaded) {
+                return;
+            }
+#else
+            if (!object || object->loaded) {
                 return;
             }
 #endif
@@ -881,6 +886,9 @@ namespace dx {
             }
             syncObjectProperties(object);
             object->postLoad();
+#ifdef __vita__
+            object->loadComplete.store(true, std::memory_order_release);
+#endif
         }
 
         void allocateData(UObject* object)

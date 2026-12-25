@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -172,6 +173,7 @@ namespace dx {
         }
     }
 
+    static std::mutex vitaRendererSpawnsMutex;
     static std::vector<UObject*> vitaRendererPendingSpawns;
     static uint32_t vitaRendererCompactionCount = 0;
     static void (*vitaBeforeCleanupCallback)() = nullptr;
@@ -183,6 +185,7 @@ namespace dx {
 
     void drainVitaRendererSpawns(std::vector<UObject*>& out, uint32_t& compactionOut)
     {
+        std::lock_guard<std::mutex> lock(vitaRendererSpawnsMutex);
         out.swap(vitaRendererPendingSpawns);
         vitaRendererPendingSpawns.clear();
         compactionOut = vitaRendererCompactionCount;
@@ -190,6 +193,7 @@ namespace dx {
 
     void resetVitaRendererSpawns(uint32_t& compactionOut)
     {
+        std::lock_guard<std::mutex> lock(vitaRendererSpawnsMutex);
         vitaRendererPendingSpawns.clear();
         compactionOut = vitaRendererCompactionCount;
     }
@@ -1185,7 +1189,10 @@ namespace dx {
 #ifdef __vita__
         extern void notifyVitaAllActorsCacheSpawn(UObject*);
         notifyVitaAllActorsCacheSpawn(a);
-        vitaRendererPendingSpawns.push_back(a);
+        {
+            std::lock_guard<std::mutex> lock(vitaRendererSpawnsMutex);
+            vitaRendererPendingSpawns.push_back(a);
+        }
 #endif
         if (level) {
             level->actors.push_back(a);
@@ -1441,7 +1448,10 @@ namespace dx {
         }
         actors.erase(std::remove(actors.begin() + std::min<ptrdiff_t>(2, static_cast<ptrdiff_t>(actors.size())), actors.end(), nullptr), actors.end());
         actorsVersion++;
-        vitaRendererCompactionCount++;
+        {
+            std::lock_guard<std::mutex> lock(vitaRendererSpawnsMutex);
+            vitaRendererCompactionCount++;
+        }
         if (level) {
             level->actors = actors;
         }
@@ -1474,7 +1484,10 @@ namespace dx {
         }
         actors.erase(std::remove(actors.begin() + std::min<ptrdiff_t>(2, static_cast<ptrdiff_t>(actors.size())), actors.end(), nullptr), actors.end());
         actorsVersion++;
-        vitaRendererCompactionCount++;
+        {
+            std::lock_guard<std::mutex> lock(vitaRendererSpawnsMutex);
+            vitaRendererCompactionCount++;
+        }
         if (level) {
             level->actors = actors;
         }

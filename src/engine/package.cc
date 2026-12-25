@@ -11,6 +11,7 @@
 #include <fstream>
 #include <stdexcept>
 #ifdef __vita__
+#include <mutex>
 #include <unordered_map>
 #endif
 
@@ -149,6 +150,7 @@ namespace dx {
         };
 
         struct PageCache {
+            std::mutex mutex;
             FdSlot fds[VitaFdSlots];
             std::vector<PageSlot> pages;
             std::unordered_map<uint64_t, size_t> index;
@@ -266,9 +268,11 @@ namespace dx {
             throw std::runtime_error("read past end of package " + packageName);
         }
         uint8_t* dst = static_cast<uint8_t*>(out);
-        // Large contiguous reads bypass the 16KB page cache to avoid polluting it with textures/audio
+        PageCache& cache = pageCache();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        // Large contiguous reads bypass the 64KB page cache to avoid polluting it with textures/audio
         if (size >= VitaPageSize * 2) {
-            SceUID fd = pageCache().openFd(fileId, filePath);
+            SceUID fd = cache.openFd(fileId, filePath);
             size_t done = 0;
             while (done < size) {
                 int r = sceIoPread(fd, dst + done, size - done, static_cast<SceOff>(offset + done));
@@ -284,7 +288,7 @@ namespace dx {
             size_t cur = offset + done;
             uint32_t pageIdx = static_cast<uint32_t>(cur / VitaPageSize);
             size_t inPage = cur % VitaPageSize;
-            const PageSlot& page = pageCache().getPage(fileId, filePath, pageIdx);
+            const PageSlot& page = cache.getPage(fileId, filePath, pageIdx);
             if (inPage >= page.validBytes) {
                 throw std::runtime_error("read past end of package " + filePath);
             }

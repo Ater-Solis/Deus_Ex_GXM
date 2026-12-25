@@ -245,7 +245,7 @@ namespace dx {
             static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.z * 64.0f)), 0, 255)),
         };
 #ifdef __vita__
-        const uint8_t minAmb = transform.identity ? 3 : 6;
+        const uint8_t minAmb = transform.identity ? 2 : 6;
         ambientBytes[0] = std::max(ambientBytes[0], minAmb);
         ambientBytes[1] = std::max(ambientBytes[1], minAmb);
         ambientBytes[2] = std::max(ambientBytes[2], minAmb);
@@ -629,7 +629,7 @@ namespace dx {
                             int32_t h = std::max(index.vClamp, 1);
                             size_t count = static_cast<size_t>(w * h);
                             Vector ambient = surfIndex < ctx->surfAmbient->size() ? (*ctx->surfAmbient)[surfIndex] : Vector {};
-                            const uint8_t minAmb = xform.identity ? 3 : 6;
+                            const uint8_t minAmb = xform.identity ? 2 : 6;
                             uint8_t amb[3] = {
                                 std::max(static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.x * 64.0f)), 0, 255)), minAmb),
                                 std::max(static_cast<uint8_t>(std::clamp(static_cast<int32_t>(std::floor(ambient.y * 64.0f)), 0, 255)), minAmb),

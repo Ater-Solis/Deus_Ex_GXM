@@ -357,8 +357,32 @@ namespace dx {
             ConfigState& s = state();
             s.systemDirectory = systemDirectory;
             std::filesystem::path userDir = userDirectory();
-            loadPreferred(s.system, userDir / "DeusEx.ini", systemDirectory / "DeusEx.ini", systemDirectory / "Default.ini");
-            loadPreferred(s.user, userDir / "User.ini", systemDirectory / "User.ini", systemDirectory / "DefUser.ini");
+            std::filesystem::path userSysPath = userDir / "DeusEx.ini";
+            std::filesystem::path userCfgPath = userDir / "User.ini";
+#ifdef __vita__
+            std::error_code ec;
+            bool freshSystem = !std::filesystem::exists(userSysPath, ec);
+            bool freshUser = !std::filesystem::exists(userCfgPath, ec);
+#endif
+            loadPreferred(s.system, userSysPath, systemDirectory / "DeusEx.ini", systemDirectory / "Default.ini");
+            loadPreferred(s.user, userCfgPath, systemDirectory / "User.ini", systemDirectory / "DefUser.ini");
+#ifdef __vita__
+            if (freshSystem) {
+                std::string videoSec = s.system.get("Engine.Engine", "ViewportManager").value_or("WinDrv.WindowsClient");
+                s.system.set(videoSec, "Brightness", "0.600000");
+                s.system.set(videoSec, "FullscreenViewportX", "720");
+                s.system.set(videoSec, "FullscreenViewportY", "408");
+                s.system.set(videoSec, "WindowedViewportX", "720");
+                s.system.set(videoSec, "WindowedViewportY", "408");
+                s.system.save();
+            }
+            if (freshUser) {
+                s.user.set("DeusEx.DeusExPlayer", "bHUDBordersTranslucent", "False");
+                s.user.set("DeusEx.DeusExPlayer", "bHUDBackgroundTranslucent", "False");
+                s.user.set("DeusEx.DeusExPlayer", "bMenusTranslucent", "False");
+                s.user.save();
+            }
+#endif
         }
 
         Ini& system()

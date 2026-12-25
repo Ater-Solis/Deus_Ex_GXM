@@ -719,7 +719,9 @@ namespace {
 
         std::string availableResolutions()
         {
-#ifdef __vita__
+#ifdef DX_VITA_GXM
+            return "640x368 720x408 960x544";
+#elif defined(__vita__)
             return "960x544";
 #else
             int display = SDL_GetWindowDisplayIndex(window);
@@ -1062,16 +1064,24 @@ namespace {
                 running = false;
             };
             dx::console::currentResHook = [this]() {
+#ifdef DX_VITA_GXM
+                return std::to_string(dx::gxm::sceneWidth()) + "x" + std::to_string(dx::gxm::sceneHeight());
+#else
                 int width = 0;
                 int height = 0;
                 getWindowSize(window, &width, &height);
                 return std::to_string(width) + "x" + std::to_string(height);
+#endif
             };
             dx::console::resolutionsHook = [this]() {
                 return availableResolutions();
             };
             dx::console::setResHook = [this](int width, int height) {
-#ifdef __vita__
+#ifdef DX_VITA_GXM
+                dx::gxm::VitaRenderThread::waitIdle();
+                dx::gxm::setSceneResolution(width, height);
+                saveVideoMode(true, dx::gxm::sceneWidth(), dx::gxm::sceneHeight());
+#elif defined(__vita__)
                 static_cast<void>(width);
                 static_cast<void>(height);
 #else
@@ -1104,6 +1114,17 @@ namespace {
                 pendingShot = file.string();
             };
             dx::console::applyAudioSettings();
+#ifdef DX_VITA_GXM
+            {
+                int savedW = videoSetting("FullscreenViewportX", 720);
+                int savedH = videoSetting("FullscreenViewportY", 408);
+                if ((savedW == 960 && savedH == 544) || (savedW == 720 && savedH == 408) || (savedW == 640 && savedH == 368)) {
+                    dx::gxm::setSceneResolution(savedW, savedH);
+                } else {
+                    dx::gxm::setSceneResolution(720, 408);
+                }
+            }
+#endif
             if (options.frames < 0 && !options.sizeGiven) {
                 bool fullscreen = videoSetting("StartupFullscreen", 0) != 0;
                 applyVideoMode(fullscreen, videoSetting(fullscreen ? "FullscreenViewportX" : "WindowedViewportX", options.width), videoSetting(fullscreen ? "FullscreenViewportY" : "WindowedViewportY", options.height));
@@ -2799,7 +2820,7 @@ namespace {
             }
             renderer->drawScene(world->level, world->actors, location, rotation, displayFov(fov, frameW, frameH), viewActor);
             renderer->endFrame();
-            renderer->applyBrightness(static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str())));
+            renderer->applyBrightness(static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.6").c_str())));
             std::vector<uint8_t> pixels;
             int shotWidth = 0;
             int shotHeight = 0;
@@ -2978,9 +2999,9 @@ namespace {
             getDrawableSize(window, &width, &height);
             render(width, height);
 #ifdef DX_VITA_GXM
-            float frameBrightness = static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str()));
+            float frameBrightness = static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.6").c_str()));
 #else
-            renderer->applyBrightness(static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str())));
+            renderer->applyBrightness(static_cast<float>(std::atof(dx::config::system().get(videoSection(), "Brightness").value_or("0.6").c_str())));
 #endif
 #ifdef __vita__
             uint64_t tAfterRender = SDL_GetPerformanceCounter();
@@ -3316,6 +3337,9 @@ namespace {
 int main(int argc, char** argv)
 {
 #ifdef __vita__
+    // Pin main thread (World::tick) to Core 0 so it never migrates onto Cores 1/2/3 and contends
+    // with dx_render_thread (Core 2), pose_w0 (Core 1), and pose_w1/AsyncVis (Core 3).
+    sceKernelChangeThreadCpuAffinityMask(SCE_KERNEL_THREAD_ID_SELF, SCE_KERNEL_CPU_MASK_USER_0);
     scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(222);
     scePowerSetGpuClockFrequency(166);

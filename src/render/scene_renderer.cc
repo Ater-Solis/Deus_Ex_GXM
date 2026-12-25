@@ -1898,9 +1898,9 @@ namespace dx {
                                 }
                             }
 #ifdef __vita__
-                            ambient.x = std::max(ambient.x, 0.047f);
-                            ambient.y = std::max(ambient.y, 0.047f);
-                            ambient.z = std::max(ambient.z, 0.047f);
+                            ambient.x = std::max(ambient.x, 0.030f);
+                            ambient.y = std::max(ambient.y, 0.030f);
+                            ambient.z = std::max(ambient.z, 0.030f);
 #endif
                             vertex.r = std::min(ambient.x, 1.0f);
                             vertex.g = std::min(ambient.y, 1.0f);
@@ -4370,7 +4370,7 @@ namespace dx {
                 bool nearDynEarly = nearDynamicLight(lightPosEarly);
                 bool isStationary = (actor::bStatic(actor) != 0) || (actor::Physics(actor) == 0);
                 uint64_t maxFastAge = nearDynEarly
-                    ? (isStationary ? (30u + (static_cast<uint64_t>(actor->handle) & 7u)) : (6u + (static_cast<uint64_t>(actor->handle) & 3u)))
+                    ? (2u + (static_cast<uint64_t>(actor->handle) & 3u))
                     : (isStationary ? 90u : 24u);
                 if ((sceneFrame - fc.gpuFastFrame < maxFastAge)
                     && (unlitActorEarly || (lightPosEarly - fc.lightLoc).sizeSquared() < 48.0f * 48.0f)) {
@@ -4652,11 +4652,13 @@ namespace dx {
         float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
         ambient += Vector { glowAmount, glowAmount, glowAmount };
 #ifdef DX_VITA_GXM
-        // Continuous minimum ambient floor matching BSP/mover floors so recessed props (keypads, cans, bottles)
-        // and held first-person weapons in zero-ambient zones never render pitch black.
-        ambient.x = std::max(ambient.x, 0.07f);
-        ambient.y = std::max(ambient.y, 0.07f);
-        ambient.z = std::max(ambient.z, 0.07f);
+        // Minimum ambient floor only for non-pawn props (keypads, cans, bottles) and held first-person
+        // weapons so recessed items stay visible at 0.5 brightness, while Pawns keep 1:1 PC silhouettes.
+        if (!actor->isA(namePawn) || actor != lightActor) {
+            ambient.x = std::max(ambient.x, 0.07f);
+            ambient.y = std::max(ambient.y, 0.07f);
+            ambient.z = std::max(ambient.z, 0.07f);
+        }
 #endif
         float scaleGlow = actor::ScaleGlow(actor);
         uint32_t actorFlags = styleFlags(actor);
@@ -5377,9 +5379,11 @@ namespace dx {
         float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
         ambient += Vector { glowAmount, glowAmount, glowAmount };
 #ifdef DX_VITA_GXM
-        ambient.x = std::max(ambient.x, 0.07f);
-        ambient.y = std::max(ambient.y, 0.07f);
-        ambient.z = std::max(ambient.z, 0.07f);
+        if (!actor->isA(namePawn) || actor != lightActor) {
+            ambient.x = std::max(ambient.x, 0.07f);
+            ambient.y = std::max(ambient.y, 0.07f);
+            ambient.z = std::max(ambient.z, 0.07f);
+        }
 #endif
         float scaleGlow = actor::ScaleGlow(actor);
         uint32_t actorFlags = styleFlags(actor);
@@ -6378,13 +6382,32 @@ namespace dx {
             return;
         }
 #endif
-        auto found = world->decals.pieces.find(actor);
-        if (found == world->decals.pieces.end() || found->second.empty()) {
-            return;
-        }
 #ifdef __vita__
         if ((actor::Location(actor) - view.location).sizeSquared() > 1200.0f * 1200.0f) {
             return;
+        }
+        size_t pieceCount = 0;
+        Vector firstPt {};
+        Vector lastPt {};
+        {
+            std::lock_guard<std::mutex> lock(world->decals.mutex);
+            auto found = world->decals.pieces.find(actor);
+            if (found == world->decals.pieces.end() || found->second.empty()) {
+                return;
+            }
+            pieceCount = found->second.size();
+            firstPt = found->second.front().vertices[0];
+            lastPt = found->second.back().vertices[2];
+        }
+#else
+        std::vector<DecalPiece> piecesCopy;
+        {
+            std::lock_guard<std::mutex> lock(world->decals.mutex);
+            auto found = world->decals.pieces.find(actor);
+            if (found == world->decals.pieces.end() || found->second.empty()) {
+                return;
+            }
+            piecesCopy = found->second;
         }
 #endif
         UTexture* texture = asTexture(actor::Texture(actor));
@@ -6401,27 +6424,33 @@ namespace dx {
         }
         float drawScale = actor::DrawScale(actor);
 #ifdef __vita__
-        const auto& pieces = found->second;
-        const Vector& firstPt = pieces.front().vertices[0];
-        const Vector& lastPt = pieces.back().vertices[2];
         DecalMeshCache& dcache = decalCaches[actor];
-        bool hit = (dcache.pieceCount == pieces.size()
+        bool hit = (dcache.pieceCount == pieceCount
             && dcache.texId == info->id
             && dcache.drawScale == drawScale
             && sameVector(dcache.firstPt, firstPt)
             && sameVector(dcache.lastPt, lastPt));
         dcache.lastFrame = sceneFrame;
         if (!hit) {
+            std::vector<DecalPiece> pieces;
+            {
+                std::lock_guard<std::mutex> lock(world->decals.mutex);
+                auto found = world->decals.pieces.find(actor);
+                if (found == world->decals.pieces.end() || found->second.empty()) {
+                    return;
+                }
+                pieces = found->second;
+            }
             dcache.pieceCount = pieces.size();
             dcache.texId = info->id;
             dcache.drawScale = drawScale;
-            dcache.firstPt = firstPt;
-            dcache.lastPt = lastPt;
+            dcache.firstPt = pieces.front().vertices[0];
+            dcache.lastPt = pieces.back().vertices[2];
             dcache.verts.clear();
             float textureScale = texture->data && texture::DrawScale(texture) > 0 ? texture::DrawScale(texture) : 1.0f;
             float uSize = static_cast<float>(info->width) * textureScale * drawScale;
             float vSize = static_cast<float>(info->height) * textureScale * drawScale;
-            static std::vector<Vector> polygon;
+            thread_local std::vector<Vector> polygon;
             for (const DecalPiece& piece : pieces) {
                 if (piece.surf < 0 || static_cast<size_t>(piece.surf) >= model->surfs.size()) {
                     continue;
@@ -6466,7 +6495,7 @@ namespace dx {
         float vSize = static_cast<float>(info->height) * textureScale * drawScale;
         std::vector<GLVertex> vertices;
         std::vector<Vector> polygon;
-        for (const DecalPiece& piece : found->second) {
+        for (const DecalPiece& piece : piecesCopy) {
             if (piece.surf < 0 || static_cast<size_t>(piece.surf) >= model->surfs.size()) {
                 continue;
             }
@@ -7395,16 +7424,20 @@ namespace dx {
                     }
                     return 0;
                 };
-                // Core 0 runs World::tick, Core 2 runs VitaRenderThread (and its own finishPreposeActorsVita share),
-                // Core 3 runs AsyncVisThread — so Core 1 (0x20000) is the dedicated contention-free prepose helper.
+                // Core 0 runs World::tick (pinned), Core 2 runs VitaRenderThread (pinned),
+                // Core 3 (0x80000 via CapUnlocker) runs non-blocking AsyncVisThread + Vita OS/GXM driver.
+                // Never place a synchronous-join pose worker on Core 3 or finishPreposeActorsVita() stalls
+                // 30-43ms waiting behind OS/AsyncVisThread preemption on Core 3.
                 hasCore3 = false;
 #ifdef DX_VITA_GXM
                 int numWorkers = 1;
+                const int masks[1] = { 0x20000 };
+                const char* names[1] = { "pose_w0" };
 #else
                 int numWorkers = 2;
-#endif
                 const int masks[3] = { 0x20000, 0x40000, 0x80000 };
                 const char* names[3] = { "pose_w0", "pose_w1", "pose_w2" };
+#endif
                 for (int k = 0; k < numWorkers; k++) {
                     workers[k].coreMask = masks[k];
                     workers[k].startSem = SDL_CreateSemaphore(0);
@@ -7630,9 +7663,11 @@ namespace dx {
             uint8_t glow = actor::AmbientGlow(actor);
             float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
             ambient += Vector { glowAmount, glowAmount, glowAmount };
-            ambient.x = std::max(ambient.x, 0.07f);
-            ambient.y = std::max(ambient.y, 0.07f);
-            ambient.z = std::max(ambient.z, 0.07f);
+            if (!actor->isA(namePawn)) {
+                ambient.x = std::max(ambient.x, 0.07f);
+                ambient.y = std::max(ambient.y, 0.07f);
+                ambient.z = std::max(ambient.z, 0.07f);
+            }
             float scaleGlow = actor::ScaleGlow(actor);
             uint32_t actorFlags = styleFlags(actor);
             bool unlitActor = actor::bUnlit(actor) != 0;
@@ -7854,7 +7889,9 @@ namespace dx {
         size_t n = jobs.size();
         vitaPreposePool.sharedNextJob.store(0, std::memory_order_relaxed);
         vitaPreposePool.launched[0] = vitaPreposePool.launched[1] = vitaPreposePool.launched[2] = false;
-        int maxLaunch = vitaPreposePool.hasCore3 ? 3 : 2;
+        // Never wake pose_w1 (Core 3) while AsyncVisThread is actively running on Core 3,
+        // otherwise finishPreposeActorsVita() blocks 30-43ms waiting for pose_w1 behind AsyncVisThread!
+        int maxLaunch = (vitaPreposePool.hasCore3 && !asyncVis.active) ? 3 : 1;
         for (int k = 0; k < maxLaunch; k++) {
             if (vitaPreposePool.workers[k].thread && n >= static_cast<size_t>(k + 1)) {
                 vitaPreposePool.workers[k].jobs = &jobs;
@@ -7883,8 +7920,7 @@ namespace dx {
             }
             VitaPreposeState::runVitaPoseJob(jobs[i], scratchLodTriangles, scratchLodAlphas, scratchPose, scratchNormals, scratchWorld, scratchWorldNormals, scratchSlotGroups, scratchLit, scratchLitDone);
         }
-        int maxLaunch = vitaPreposePool.hasCore3 ? 3 : 2;
-        for (int k = 0; k < maxLaunch; k++) {
+        for (int k = 0; k < 3; k++) {
             if (vitaPreposePool.launched[k]) {
                 SDL_SemWait(vitaPreposePool.workers[k].doneSem);
                 vitaPreposePool.launched[k] = false;
@@ -9010,6 +9046,8 @@ namespace dx {
 #ifdef __vita__
         vitaProf.beginEndMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEnd0).count();
 #endif
+        device->setDepthWrite(true);
+        device->clear(false, true, 1.0f);
         device->useShader();
     }
 

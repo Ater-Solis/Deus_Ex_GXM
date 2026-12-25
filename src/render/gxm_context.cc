@@ -277,13 +277,57 @@ namespace dx::gxm {
         int frontBufferIndex = 0;
         int backBufferIndex = 0;
 
-        // Offscreen 3D scene RT (960x544 x3 color + shared depth)
+        // Offscreen 3D scene RT (dynamic 640x368 / 720x408 over pre-allocated 720x408 CDRAM, or DirectToDisplay at 960x544)
+        int curSceneWidth = 720;
+        int curSceneHeight = 408;
+        int curSceneStride = 720;
+        bool curDirectToDisplay = false;
         SceGxmRenderTarget* offscreenRT = nullptr;
         RawMemBlock offscreenColorMem[DisplayBufferCount];
         SceGxmColorSurface offscreenColorSurface[DisplayBufferCount];
         SceGxmTexture offscreenColorTex[DisplayBufferCount];
         RawMemBlock offscreenDepthMem;
         SceGxmDepthStencilSurface offscreenDepthSurface;
+
+        bool configureOffscreenTarget(int w, int h)
+        {
+            if (offscreenRT) {
+                sceGxmDestroyRenderTarget(offscreenRT);
+                offscreenRT = nullptr;
+            }
+            SceGxmRenderTargetParams offRtParams {};
+            offRtParams.flags = 0;
+            offRtParams.width = static_cast<uint16_t>(w);
+            offRtParams.height = static_cast<uint16_t>(h);
+            offRtParams.scenesPerFrame = 1;
+            offRtParams.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+            offRtParams.multisampleLocations = 0;
+            offRtParams.driverMemBlock = -1;
+            if (sceGxmCreateRenderTarget(&offRtParams, &offscreenRT) < 0) {
+                std::fprintf(stderr, "[GXM] offscreenRT %dx%d failed\n", w, h);
+                return false;
+            }
+            const int stride = w;
+            for (int i = 0; i < DisplayBufferCount; i++) {
+                sceGxmColorSurfaceInit(&offscreenColorSurface[i], SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+                    SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                    SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, w, h, stride,
+                    offscreenColorMem[i].base);
+                sceGxmTextureInitLinear(&offscreenColorTex[i], offscreenColorMem[i].base,
+                    SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, w, h, 0);
+                sceGxmTextureSetMinFilter(&offscreenColorTex[i], SCE_GXM_TEXTURE_FILTER_LINEAR);
+                sceGxmTextureSetMagFilter(&offscreenColorTex[i], SCE_GXM_TEXTURE_FILTER_LINEAR);
+                sceGxmTextureSetUAddrMode(&offscreenColorTex[i], SCE_GXM_TEXTURE_ADDR_CLAMP);
+                sceGxmTextureSetVAddrMode(&offscreenColorTex[i], SCE_GXM_TEXTURE_ADDR_CLAMP);
+            }
+            const unsigned int offDepthW = static_cast<unsigned int>(alignUp(w, SCE_GXM_TILE_SIZEX));
+            sceGxmDepthStencilSurfaceInit(&offscreenDepthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+                SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, offDepthW, offscreenDepthMem.base, nullptr);
+            sceGxmDepthStencilSurfaceSetBackgroundDepth(&offscreenDepthSurface, 1.0f);
+            sceGxmDepthStencilSurfaceSetForceLoadMode(&offscreenDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+            sceGxmDepthStencilSurfaceSetForceStoreMode(&offscreenDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+            return true;
+        }
 
         // Dynamic vertex & index rings (triple-buffered)
         constexpr size_t FrameVertexRingSize = 6 * 1024 * 1024;
@@ -708,52 +752,27 @@ namespace dx::gxm {
         sceGxmDepthStencilSurfaceSetForceLoadMode(&displayDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&displayDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
 
-        // Offscreen 3D scene render target (skipped in DirectToDisplay mode when Scene == Display)
-        if constexpr (!DirectToDisplay) {
-            SceGxmRenderTargetParams offRtParams {};
-            offRtParams.flags = 0;
-            offRtParams.width = SceneWidth;
-            offRtParams.height = SceneHeight;
-            offRtParams.scenesPerFrame = 1;
-            offRtParams.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
-            offRtParams.multisampleLocations = 0;
-            offRtParams.driverMemBlock = -1;
-            if (sceGxmCreateRenderTarget(&offRtParams, &offscreenRT) < 0) {
-                std::fprintf(stderr, "[GXM] offscreenRT failed\n");
+        // Pre-allocate offscreen 3D scene CDRAM at max offscreen preset (720x408) so runtime switching
+        // between 640x368, 720x408, and 960x544 (DirectToDisplay) never reallocates CDRAM.
+        for (int i = 0; i < DisplayBufferCount; i++) {
+            size_t offBytes = static_cast<size_t>(MaxOffscreenStride) * MaxOffscreenHeight * 4;
+            if (!offscreenColorMem[i].alloc("gxm_scene_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, offBytes, 256 * 1024, 1)) {
+                std::fprintf(stderr, "[GXM] offscreenColorMem[%d] failed\n", i);
                 return false;
             }
-
-            for (int i = 0; i < DisplayBufferCount; i++) {
-                size_t offBytes = static_cast<size_t>(SceneStride) * SceneHeight * 4;
-                if (!offscreenColorMem[i].alloc("gxm_scene_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, offBytes, 256 * 1024, 1)) {
-                    std::fprintf(stderr, "[GXM] offscreenColorMem[%d] failed\n", i);
-                    return false;
-                }
-                std::memset(offscreenColorMem[i].base, 0, offBytes);
-                sceGxmColorSurfaceInit(&offscreenColorSurface[i], SCE_GXM_COLOR_FORMAT_A8B8G8R8,
-                    SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
-                    SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, SceneWidth, SceneHeight, SceneStride,
-                    offscreenColorMem[i].base);
-                sceGxmTextureInitLinear(&offscreenColorTex[i], offscreenColorMem[i].base,
-                    SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, SceneWidth, SceneHeight, 0);
-                sceGxmTextureSetMinFilter(&offscreenColorTex[i], SCE_GXM_TEXTURE_FILTER_LINEAR);
-                sceGxmTextureSetMagFilter(&offscreenColorTex[i], SCE_GXM_TEXTURE_FILTER_LINEAR);
-                sceGxmTextureSetUAddrMode(&offscreenColorTex[i], SCE_GXM_TEXTURE_ADDR_CLAMP);
-                sceGxmTextureSetVAddrMode(&offscreenColorTex[i], SCE_GXM_TEXTURE_ADDR_CLAMP);
-            }
-
-            const unsigned int offDepthW = static_cast<unsigned int>(alignUp(SceneWidth, SCE_GXM_TILE_SIZEX));
-            const unsigned int offDepthH = static_cast<unsigned int>(alignUp(SceneHeight, SCE_GXM_TILE_SIZEY));
-            if (!offscreenDepthMem.alloc("gxm_scene_ds", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
-                    static_cast<size_t>(offDepthW) * offDepthH * 4, 256 * 1024, 1)) {
-                std::fprintf(stderr, "[GXM] offscreenDepthMem failed\n");
+            std::memset(offscreenColorMem[i].base, 0, offBytes);
+        }
+        const unsigned int maxOffDepthW = static_cast<unsigned int>(alignUp(MaxOffscreenWidth, SCE_GXM_TILE_SIZEX));
+        const unsigned int maxOffDepthH = static_cast<unsigned int>(alignUp(MaxOffscreenHeight, SCE_GXM_TILE_SIZEY));
+        if (!offscreenDepthMem.alloc("gxm_scene_ds", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+                static_cast<size_t>(maxOffDepthW) * maxOffDepthH * 4, 256 * 1024, 1)) {
+            std::fprintf(stderr, "[GXM] offscreenDepthMem failed\n");
+            return false;
+        }
+        if (!curDirectToDisplay) {
+            if (!configureOffscreenTarget(curSceneWidth, curSceneHeight)) {
                 return false;
             }
-            sceGxmDepthStencilSurfaceInit(&offscreenDepthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
-                SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, offDepthW, offscreenDepthMem.base, nullptr);
-            sceGxmDepthStencilSurfaceSetBackgroundDepth(&offscreenDepthSurface, 1.0f);
-            sceGxmDepthStencilSurfaceSetForceLoadMode(&offscreenDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
-            sceGxmDepthStencilSurfaceSetForceStoreMode(&offscreenDepthSurface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
         }
 
         // Shader patcher
@@ -1030,9 +1049,60 @@ namespace dx::gxm {
         return zeroBuf;
     }
 
+    int sceneWidth()
+    {
+        return curSceneWidth;
+    }
+
+    int sceneHeight()
+    {
+        return curSceneHeight;
+    }
+
+    bool isDirectToDisplay()
+    {
+        return curDirectToDisplay;
+    }
+
+    void setSceneResolution(int width, int height)
+    {
+        static_cast<void>(height);
+        int w = 720;
+        int h = 408;
+        // Always route 3D through offscreenRT -> blitOffscreenToDisplay() so the in-game gamma/brightness
+        // curve (uGamma) works identically across all three presets (640x368, 720x408, and 960x544).
+        const bool direct = false;
+        if (width >= 840) {
+            w = DisplayWidth;
+            h = DisplayHeight;
+        } else if (width >= 680) {
+            w = 720;
+            h = 408;
+        } else {
+            w = 640;
+            h = 368;
+        }
+        if (w == curSceneWidth && h == curSceneHeight && direct == curDirectToDisplay) {
+            return;
+        }
+        if (gxmCtx) {
+            endCurrentScene();
+            sceGxmFinish(gxmCtx);
+            if (!direct) {
+                if (!configureOffscreenTarget(w, h)) {
+                    return;
+                }
+            }
+        }
+        curSceneWidth = w;
+        curSceneHeight = h;
+        curSceneStride = w;
+        curDirectToDisplay = direct;
+    }
+
     void beginOffscreenScene()
     {
-        if constexpr (DirectToDisplay) {
+        if (curDirectToDisplay) {
             beginDisplayScene();
             return;
         }
@@ -1076,12 +1146,12 @@ namespace dx::gxm {
 
     int currentTargetWidth()
     {
-        return activeScene == ActiveScene::Offscreen ? SceneWidth : DisplayWidth;
+        return activeScene == ActiveScene::Offscreen ? curSceneWidth : DisplayWidth;
     }
 
     int currentTargetHeight()
     {
-        return activeScene == ActiveScene::Offscreen ? SceneHeight : DisplayHeight;
+        return activeScene == ActiveScene::Offscreen ? curSceneHeight : DisplayHeight;
     }
 
     void setActiveDepthState(bool test, bool write, DepthFunc func)
@@ -1234,7 +1304,7 @@ namespace dx::gxm {
 
     void blitOffscreenToDisplay()
     {
-        if constexpr (DirectToDisplay) {
+        if (curDirectToDisplay) {
             beginDisplayScene();
             return;
         }

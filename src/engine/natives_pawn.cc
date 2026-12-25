@@ -2911,7 +2911,11 @@ namespace dx {
             auto cmpGreater = [](const QueueItem& a, const QueueItem& b) { return a.first > b.first; };
             static std::vector<QueueItem> heap;
             heap.clear();
+#ifdef __vita__
+            for (const auto& [node, distance] : pathnodeList(self, 6, start, false, false)) {
+#else
             for (const auto& [node, distance] : pathnodeList(self, 32, start, false, false)) {
+#endif
                 int32_t d = static_cast<int32_t>(distance);
                 if (navigationpoint::visitedWeight(node) > d) {
                     navigationpoint::visitedWeight(node) = d;

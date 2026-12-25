@@ -2,6 +2,7 @@
 
 #include "core/name.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -109,6 +110,7 @@ namespace dx {
         Linker* linker = nullptr;
         int32_t exportRef = 0;
         bool loaded = true;
+        std::atomic<bool> loadComplete { true };
         bool destroyed = false;
         bool singular = false;
         std::unique_ptr<StateFrame> stateFrame;
